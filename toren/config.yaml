@@ -1,0 +1,14 @@
+name: Lunchroom Planner
+version: "0.3.1"
+slug: torenrooster
+description: Lunchroom • planner en uurbezetting januari 2027
+arch: [aarch64]
+startup: application
+boot: manual
+ingress: true
+ingress_port: 8099
+options:
+  planner_wachtwoord: ""
+schema:
+  import_json: "str?"
+  planner_wachtwoord: password
