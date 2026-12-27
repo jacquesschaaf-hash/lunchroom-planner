@@ -1,0 +1,2 @@
+# Lunchroom Planner
+Installeer naast de lokale proef. Gebruik een uniek planner_wachtwoord van ten minste 12 tekens. Voeg de inhoud van het verstrekte privébestand eenmalig als import_json toe. De import controleert de exacte bestandsinhoud. Verwijder deze optie na controle. De database blijft in /data. Houd configuratie en back-ups privé. Bestaande accounts en notities van een andere installatie gaan niet automatisch mee. Gebruik alleen de planner tijdens de proef.
