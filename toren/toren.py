@@ -471,6 +471,101 @@ if __name__=='toren':
     setup_counts()
     if HIST:threading.Thread(target=refresh,daemon=True).start()
 
+from zoneinfo import ZoneInfo
+def localminute():
+    return datetime.now(ZoneInfo('Europe/Amsterdam')).strftime('%Y-%m-%d %H:%M')
+with db:
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS offers(id INTEGER PRIMARY KEY AUTOINCREMENT, shift_id INTEGER UNIQUE, owner TEXT, d TEXT, a TEXT, b TEXT);
+    CREATE TABLE IF NOT EXISTS applicants(id INTEGER PRIMARY KEY AUTOINCREMENT, offer INTEGER, name TEXT, UNIQUE(offer,name));
+    CREATE TABLE IF NOT EXISTS takeovers(shift_id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TRIGGER IF NOT EXISTS clean_offer AFTER DELETE ON offers BEGIN
+      DELETE FROM applicants WHERE offer=OLD.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS cancel_changed AFTER UPDATE ON shifts
+    WHEN OLD.name<>NEW.name OR OLD.d<>NEW.d OR OLD.a<>NEW.a OR OLD.b<>NEW.b BEGIN
+      DELETE FROM offers WHERE shift_id=OLD.id;
+      DELETE FROM takeovers WHERE shift_id=OLD.id AND (OLD.name<>NEW.name OR OLD.d<>NEW.d);
+    END;
+    CREATE TRIGGER IF NOT EXISTS cancel_deleted AFTER DELETE ON shifts BEGIN
+      DELETE FROM offers WHERE shift_id=OLD.id;
+      DELETE FROM takeovers WHERE shift_id=OLD.id;
+    END;
+    """)
+def eligible(name,d,a,b):
+    return not (q('select 1 from away where d=? and name=?',(d,name)).fetchone() or
+                q('select 1 from shifts where d=? and name=? and a<? and b>?',(d,name,b,a)).fetchone())
+def ranking(k,d,a,b):
+    rows=q("""select a.id,a.name,count(s.id) as total from applicants a
+    join people p on p.name=a.name and p.admin=0
+    left join takeovers t on t.name=a.name
+    left join shifts s on s.id=t.shift_id and s.name=t.name and s.d||' '||s.b<=?
+    where a.offer=? group by a.id order by total desc,a.id""",(localminute(),k))
+    return [(i,n,total,eligible(n,d,a,b)) for i,n,total in rows]
+def offer_action(op,f,user,admin):
+    q('BEGIN IMMEDIATE')
+    now=localminute()
+    if op=='vacancy' and admin:
+        d,a,b=f['d'],f['a'],f['b']
+        if date.fromisoformat(d).isoformat()!=d or not all(re.fullmatch(r'(?:[01][0-9]|2[0-3]):(?:00|15|30|45)',v) for v in (a,b)) or a>=b or d+' '+a<=now:raise ValueError
+        q('insert into offers(d,a,b) values(?,?,?)',(d,a,b))
+        return d
+    k=int(f['id'])
+    if op=='offer':
+        s=q('select name,d,a,b from shifts where id=?',(k,)).fetchone()
+        if not s or (not admin and s[0]!=user) or s[1]+' '+s[2]<=now:raise ValueError
+        q('insert into offers(shift_id,owner,d,a,b) values(?,?,?,?,?)',(k,*s))
+        return s[1]
+    row=q('select shift_id,owner,d,a,b from offers where id=?',(k,)).fetchone()
+    if not row:raise ValueError
+    sid,owner,d,a,b=row
+    if d+' '+a<=now:raise ValueError
+    if op=='close_offer' and (admin or user==owner):
+        q('delete from offers where id=?',(k,))
+    elif op=='apply' and not admin and user!=owner and eligible(user,d,a,b):
+        q('insert into applicants(offer,name) values(?,?)',(k,user))
+    elif op=='withdraw' and not admin:
+        q('delete from applicants where offer=? and name=?',(k,user))
+    elif op=='assign' and admin:
+        valid=[x for x in ranking(k,d,a,b) if x[3]]
+        if not valid or valid[0][0]!=int(f['candidate']):raise ValueError
+        name=valid[0][1]
+        if sid:
+            if q('update shifts set name=? where id=? and name=? and d=? and a=? and b=?',(name,sid,owner,d,a,b)).rowcount!=1:raise ValueError
+            q('insert into takeovers values(?,?)',(sid,name))
+        else:
+            q("insert into shifts(name,d,a,b,role) values(?,?,?,?,'Lunchroom')",(name,d,a,b))
+        q('delete from offers where id=?',(k,))
+    else:raise ValueError
+    return d
+def offer_panel(user,admin,form):
+    now=localminute()
+    items=list(q("select id,owner,d,a,b from offers where d||' '||a>? order by d,a,id",(now,)))
+    out='<section><h2>Open diensten · '+str(len(items))+'</h2><p>De planner bevestigt de toewijzing. Meeste afgelopen overnames eerst, bij gelijke stand telt de volgorde van inschrijven. Tot bevestiging blijft de originele dienst staan.</p>'
+    if admin:
+        out+='<details><summary>Nieuwe dienst openstellen</summary>'+form('vacancy',f'<label>Dag<input type=date required name=d min="{now[:10]}"></label><label>Van<input type=time name=a step=900 required value=12:00></label><label>Tot<input type=time name=b step=900 required value=15:00></label>','Openstellen')+'</details>'
+    for k,owner,d,a,b in items:
+        field=f'<input type=hidden name=id value="{k}">'
+        out+=f'<article><b>{d[8:]}-{d[5:7]}-{d[:4]} · {a}–{b}</b><div>'
+        if owner:out+='Overname'+(' van '+h(owner) if admin else '')
+        else:out+='Nieuwe dienst'
+        if admin:
+            first=True
+            candidates=ranking(k,d,a,b)
+            if not candidates:out+='<p>Nog geen inschrijvingen</p>'
+            for i,n,count,ok in candidates:
+                out+='<p>'+h(n)+f' · {count} overgenomen'+('' if ok else ' · verhinderd of overlap')+'</p>'
+                if first and ok:
+                    out+=form('assign',field+f'<input type=hidden name=candidate value="{i}">','Toewijzen aan '+h(n))
+                    first=False
+        if admin or owner==user:out+=form('close_offer',field,'Aanbod intrekken')
+        elif q('select 1 from applicants where offer=? and name=?',(k,user)).fetchone():
+            out+=('<b> · Ingeschreven</b>' if eligible(user,d,a,b) else ' · Inschrijving geblokkeerd door verhindering of overlap')+form('withdraw',field,'Inschrijving intrekken')
+        elif eligible(user,d,a,b):out+=form('apply',field,'Inschrijven')
+        else:out+=' · Verhinderd of al ingepland'
+        out+='</div></article>'
+    return out+'</section>'
+
 def app(e,start):
     external=e.get('rooster.external',False)
     cookie='__Host-rooster' if external else 'toren'
@@ -559,6 +654,9 @@ def app(e,start):
                             q('delete from second_factor')
                             pending.clear()
                         else:raise ValueError
+                    elif op in ('vacancy','offer','close_offer','apply','withdraw','assign'):
+                        target=date.fromisoformat(offer_action(op,f,user,admin))
+                        m=target-timedelta(days=target.weekday())
                     elif op=='exit':
                         sessions.pop(sid,None)
                         return redirect('')
@@ -584,7 +682,7 @@ def app(e,start):
                         else:raise ValueError
                     else:raise ValueError
                 if not msg:return redirect()
-        except (ValueError,KeyError,sqlite3.IntegrityError):msg='Controleer de invoer, tijden en eventuele dubbele naam.'
+        except (ValueError,KeyError,sqlite3.IntegrityError):msg='Controleer je invoer. Bij een gewijzigde dienst of inschrijving kun je de actuele lijst hieronder bekijken.'
     out='<p>'+msg+'</p>' if msg else ''
     def form(op,fields,button):
         return f'<form method=post><input type=hidden name=csrf value="{csrf}"><input type=hidden name=op value="{op}">{fields}<button>{button}</button></form>'
@@ -593,6 +691,7 @@ def app(e,start):
     if not user and external and not PASSWORD_ONLY:creds+=otp
     if not user:return reply(out+'<section><h2>Inloggen</h2>'+form('login',creds,'Inloggen')+'</section>')
     out+=f'<section>{h(user)} · '+('Planner' if admin else 'Mijn diensten')+form('exit','','Uitloggen')+'</section>'
+    out+=offer_panel(user,admin,form)
     if admin and user=='planner' and not external:
         if enabled():
             panel=('<b>Internettoegang ingeschakeld · planner alleen met wachtwoord</b>' if PASSWORD_ONLY else '<b>Internettoegang ingeschakeld · planner met authenticator</b>')+form('disable','','Internettoegang uitschakelen')
@@ -626,6 +725,8 @@ def app(e,start):
         for key,n,a,b,role in rows:
             total+=int(b[:2])*60+int(b[3:])-int(a[:2])*60-int(a[3:])
             out+=f'<main>{a} – {b} &nbsp; <b>{h(n)}</b> · {h(role)} '+('⚠ Verhinderd ' if n in away else '')
+            if d+' '+a>localminute() and not q('select 1 from offers where shift_id=?',(key,)).fetchone():
+                out+=form('offer',f'<input type=hidden name=id value="{key}">','Ter overname aanbieden')
             if admin:
                 choices=opts.replace('<option>'+h(n)+'</option>','<option selected>'+h(n)+'</option>')
                 out+='<details><summary>Dienst wijzigen of overdragen</summary>'+form('edit',f'<input type=hidden name=id value={key}><label>Naam<select name=n>{choices}</select></label><label>Dag<input name=d type=date value="{d}" required></label><label>Van<input type=time step=900 name=a value="{a}" required></label><label>Tot<input type=time step=900 name=b value="{b}" required></label>','Opslaan')+'</details>'
