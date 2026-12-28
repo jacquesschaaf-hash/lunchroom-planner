@@ -169,7 +169,7 @@ def import_wages(e,start):
         logging.warning('Aantal ingelezen tarieven %d',len(rows))
         return end('200 OK')
     except (ValueError,TypeError,KeyError,sqlite3.IntegrityError):return end('400 Bad Request')
-def month(e,start,params):
+def month(e,start,params,csrf):
     import calendar
     def respond(body,status='200 OK',typ='text/html',extra=[]):
         start(status,[('Content-Type',typ+'; charset=utf-8'),('Cache-Control','no-store'),('Content-Security-Policy',"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'; connect-src 'self'")]+extra)
@@ -389,22 +389,106 @@ function render(){
 render()
 </script></html>"""
 
+import pyotp,subprocess
+PUBLIC_HOST='rooster.deverkeerstoren.nl'
+with db:
+    q('create table if not exists second_factor(id integer primary key, secret text, last_step integer)')
+pending={}
+def enabled():
+    return q('select 1 from second_factor where id=1').fetchone() is not None
+def check_code(code,now):
+    if not re.fullmatch('[0-9]{6}',code):return False
+    row=q('select secret,last_step from second_factor where id=1').fetchone()
+    step=int(now//30)
+    if not row or step<=row[1] or not pyotp.TOTP(row[0]).verify(code,for_time=int(now)):return False
+    with db:
+        return q('update second_factor set last_step=? where id=1 and last_step<? and secret=?',(step,step,row[0])).rowcount==1
+def public_app(e,start):
+    if e.get('REMOTE_ADDR')!='127.0.0.1' or e.get('HTTP_HOST')!=PUBLIC_HOST or e.get('PATH_INFO')!='/' or not enabled():
+        start('404 Not Found',[]);return [b'']
+    if e['REQUEST_METHOD'] not in ('GET','HEAD') and (e['REQUEST_METHOD']!='POST' or e.get('HTTP_ORIGIN')!='https://'+PUBLIC_HOST):
+        start('403 Forbidden',[]);return [b'']
+    e['rooster.external']=True
+    return app(e,start)
+CADDY="""{
+    admin off
+    auto_https disable_redirects
+    https_port 8443
+    servers {
+        protocols h1 h2
+        timeouts {
+            read_body 15s
+            read_header 10s
+        }
+    }
+}
+https://rooster.deverkeerstoren.nl {
+    tls {
+        issuer acme {
+            disable_http_challenge
+        }
+    }
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+        X-Frame-Options DENY
+        -Server
+    }
+    request_body {
+        max_size 16KB
+    }
+    reverse_proxy 127.0.0.1:8101 {
+        header_up Host rooster.deverkeerstoren.nl
+    }
+}
+"""
+def gateway():
+    cfg=root/'Caddyfile'
+    cfg.write_text(CADDY)
+    env=dict(os.environ,XDG_DATA_HOME=str(root/'tls'),XDG_CONFIG_HOME=str(root/'cfg'))
+    with sqlite3.connect(root/'rooster.db') as conn:
+        while True:
+            active=conn.execute('select 1 from second_factor where id=1').fetchone()
+            if not active:
+                time.sleep(3)
+                continue
+            procs=[]
+            try:
+                for command in [['gunicorn','--chdir','/app','--workers','1','--bind','127.0.0.1:8101','toren:public_app'],['caddy','run','--config',str(cfg),'--adapter','caddyfile']]:
+                    procs.append(subprocess.Popen(command,env=env))
+                while all(p.poll() is None for p in procs) and conn.execute('select 1 from second_factor where id=1').fetchone():
+                    time.sleep(3)
+            finally:
+                for p in procs:
+                    if p.poll() is None:p.terminate()
+                for p in procs:p.wait()
+            time.sleep(5)
+if __name__=='toren':
+    setup_counts()
+    if HIST:threading.Thread(target=refresh,daemon=True).start()
+
 def app(e,start):
+    external=e.get('rooster.external',False)
+    cookie='__Host-rooster' if external else 'toren'
     def reply(body='',status='200 OK',extra=None):
         start(status,[('Content-Type','text/html; charset=utf-8'),('Cache-Control','no-store'),('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'")]+(extra or []))
         return [(style+body).encode()]
     host=e.get('HTTP_HOST','')
-    if e.get('REMOTE_ADDR')!='172.30.32.2':return reply('Ongeldig adres','403 Forbidden')
-    if e.get('PATH_INFO')=='/import-lonen':return import_wages(e,start)
+    if not external and e.get('REMOTE_ADDR')!='172.30.32.2':return reply('Ongeldig adres','403 Forbidden')
+    if not external and e.get('PATH_INFO')=='/import-lonen':return import_wages(e,start)
     c=SimpleCookie(e.get('HTTP_COOKIE',''))
-    sid=c['toren'].value if 'toren' in c else ''
+    sid=c[cookie].value if cookie in c else ''
     user,admin,end=sessions.get(sid,('',0,0))
     now=time.time()
     if now>end:user,admin='',0
+    if external:
+        for k in list(sessions):
+            if sessions[k][2]<now:sessions.pop(k,None)
+    csrf=hashlib.sha256((globals()['csrf']+sid).encode()).hexdigest() if external and user else globals()['csrf']
     params=parse_qs(e['QUERY_STRING'])
     if 'blad' in params:
         if not (user=='planner' and admin):return reply('Log in als planner','403 Forbidden')
-        return month(e,start,params)
+        return month(e,start,params,csrf)
     if 'bezetting' in parse_qs(e['QUERY_STRING']):
         def send(body,status='200 OK',mime='text/plain'):
             start(status,[('Content-Type',mime+'; charset=utf-8'),('Cache-Control','no-store'),('Content-Security-Policy',"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'")])
@@ -428,7 +512,7 @@ def app(e,start):
     msg=''
     def redirect(token=None):
         headers=[('Location','?week='+str(m))]
-        if token is not None:headers.append(('Set-Cookie','toren='+token+'; HttpOnly; SameSite=Strict'))
+        if token is not None:headers.append(('Set-Cookie',cookie+'='+token+'; HttpOnly; SameSite=Strict'+('; Secure; Path=/' if external else '')))
         return reply('','303 See Other',headers)
     try:
         m=date.fromisoformat(parse_qs(e['QUERY_STRING']).get('week',[str(date.today())])[0])
@@ -447,16 +531,31 @@ def app(e,start):
                 failures[:]=[t for t in failures if now-t<60]
                 if len(failures)>=8:return reply('Wacht een minuut en probeer opnieuw.','429 Too Many Requests')
                 row=q('select salt,pw,admin from people where name=?',(n,)).fetchone()
-                if row and secrets.compare_digest(row[1],digest(f['p'],row[0])):
+                valid=secrets.compare_digest(row[1] if row else bytes(32),digest(f['p'],row[0] if row else bytes(16)))
+                if row and valid and (not external or not row[2] or check_code(f.get('otp',''),now)):
                     token=secrets.token_urlsafe(32)
-                    sessions[token]=(n,row[2],now+28800)
+                    sessions[token]=(n,row[2],now+(3600 if external and row[2] else 28800))
                     if row[2]:m=date(2026,12,28)
                     return redirect(token)
                 failures.append(now)
-                msg='Naam of wachtwoord klopt niet.'
+                msg='Controleer je inloggegevens en eventuele verificatiecode.'
             elif user:
                 with db:
-                    if op=='exit':
+                    if not external and admin and user=='planner' and op in ('enroll','confirm','disable'):
+                        if op=='enroll' and not enabled():
+                            pending[sid]=(pyotp.random_base32(),now+600)
+                        elif op=='confirm' and not enabled():
+                            secret,until=pending.get(sid,('',0))
+                            if until<now or not pyotp.TOTP(secret).verify(f.get('otp','')):
+                                msg='Code ongeldig of verlopen. Controleer de code of start opnieuw.'
+                            else:
+                                q('insert into second_factor values(1,?,?)',(secret,int(now//30)))
+                                pending.clear()
+                        elif op=='disable':
+                            q('delete from second_factor')
+                            pending.clear()
+                        else:raise ValueError
+                    elif op=='exit':
                         sessions.pop(sid,None)
                         return redirect('')
                     elif op=='add' and admin:add(n,f['p'])
@@ -486,8 +585,19 @@ def app(e,start):
     def form(op,fields,button):
         return f'<form method=post><input type=hidden name=csrf value="{csrf}"><input type=hidden name=op value="{op}">{fields}<button>{button}</button></form>'
     creds='<label>Naam<input required maxlength=40 name=n></label><label>Wachtwoord · minimaal 12 tekens<input type=password required minlength=12 name=p></label>'
+    otp='<label>Authenticatorcode (alleen planner)<input name=otp inputmode=numeric autocomplete=one-time-code pattern="[0-9]{6}"></label>'
+    if not user and external:creds+=otp
     if not user:return reply(out+'<section><h2>Inloggen</h2>'+form('login',creds,'Inloggen')+'</section>')
     out+=f'<section>{h(user)} · '+('Planner' if admin else 'Mijn diensten')+form('exit','','Uitloggen')+'</section>'
+    if admin and user=='planner' and not external:
+        if enabled():
+            panel='<b>Internettoegang ingeschakeld · planner met authenticator</b>'+form('disable','','Internettoegang uitschakelen')
+        else:
+            panel='<b>Internettoegang uit</b>'+form('enroll','','Authenticator koppelen')
+            secret,until=pending.get(sid,('',0))
+            if until>now:
+                panel+='<p>Voeg in je authenticator een tijdgebonden sleutel toe voor Rooster planner. Houd deze sleutel privé. Deel geen screenshot. Geldig voor koppeling gedurende 10 minuten.</p><code>'+secret+'</code>'+form('confirm',otp,'Code bevestigen en HTTPS starten')
+        out+='<section>'+panel+'</section>'
     if admin:
         out+='<section><h2>Lunchroom · januari 2027</h2><nav><a href="?blad=2027-01">Maandblad · diensten wijzigen</a><a href="?bezetting=1">Maandoverzicht · bezetting en afwijkingen</a>'
         for first,last in [(2,3),(5,10),(12,17),(19,24),(26,31)]:
@@ -533,5 +643,6 @@ if __name__=='__main__':
     except Exception:logging.warning('Controleer januari_omzet')
     logging.warning("Omzet geladen voor %d verkoopdagen",len(HIST))
     if HIST:threading.Thread(target=refresh,daemon=True).start()
+    threading.Thread(target=gateway,daemon=True).start()
     with make_server('0.0.0.0',8099,app,handler_class=Quiet) as server:
         server.serve_forever()
