@@ -403,11 +403,15 @@ def check_code(code,now):
     if not row or step<=row[1] or not pyotp.TOTP(row[0]).verify(code,for_time=int(now)):return False
     with db:
         return q('update second_factor set last_step=? where id=1 and last_step<? and secret=?',(step,step,row[0])).rowcount==1
+PASSWORD_ONLY=json.loads((root/'options.json').read_text()).get('planner_alleen_wachtwoord') is True
 def public_app(e,start):
+    def error(status,message):
+        start(status,[('Content-Type','text/html; charset=utf-8'),('Cache-Control','no-store'),('Content-Security-Policy',"default-src 'none'; frame-ancestors 'none'")])
+        return [('<!doctype html><html lang=nl><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Rooster</title><p>'+message+'</p><a href="/">Terug naar inloggen</a></html>').encode()]
     if e.get('REMOTE_ADDR')!='127.0.0.1' or e.get('HTTP_HOST')!=PUBLIC_HOST or e.get('PATH_INFO')!='/' or not enabled():
-        start('404 Not Found',[]);return [b'']
+        return error('404 Not Found','Deze pagina is niet beschikbaar.')
     if e['REQUEST_METHOD'] not in ('GET','HEAD') and (e['REQUEST_METHOD']!='POST' or e.get('HTTP_ORIGIN')!='https://'+PUBLIC_HOST):
-        start('403 Forbidden',[]);return [b'']
+        return error('403 Forbidden','Herkomst van het formulier niet bevestigd. Open de inlogpagina opnieuw in je browser.')
     e['rooster.external']=True
     return app(e,start)
 CADDY="""{
@@ -430,7 +434,7 @@ https://rooster.deverkeerstoren.nl {
     }
     header {
         X-Content-Type-Options nosniff
-        Referrer-Policy no-referrer
+        Referrer-Policy strict-origin-when-cross-origin
         X-Frame-Options DENY
         -Server
     }
@@ -511,7 +515,7 @@ def app(e,start):
         return send(JAN.replace('__CSRF__',csrf).replace('__STATE__',payload).replace('__LIVE__',live(),1),mime='text/html')
     msg=''
     def redirect(token=None):
-        headers=[('Location','?week='+str(m))]
+        headers=[('Location',('/' if external else '')+'?week='+str(m))]
         if token is not None:headers.append(('Set-Cookie',cookie+'='+token+'; HttpOnly; SameSite=Strict'+('; Secure; Path=/' if external else '')))
         return reply('','303 See Other',headers)
     try:
@@ -532,13 +536,13 @@ def app(e,start):
                 if len(failures)>=8:return reply('Wacht een minuut en probeer opnieuw.','429 Too Many Requests')
                 row=q('select salt,pw,admin from people where name=?',(n,)).fetchone()
                 valid=secrets.compare_digest(row[1] if row else bytes(32),digest(f['p'],row[0] if row else bytes(16)))
-                if row and valid and (not external or not row[2] or check_code(f.get('otp',''),now)):
+                if row and valid and (not external or not row[2] or PASSWORD_ONLY or check_code(f.get('otp',''),now)):
                     token=secrets.token_urlsafe(32)
                     sessions[token]=(n,row[2],now+(3600 if external and row[2] else 28800))
                     if row[2]:m=date(2026,12,28)
                     return redirect(token)
                 failures.append(now)
-                msg='Controleer je inloggegevens en eventuele verificatiecode.'
+                msg='Controleer naam en wachtwoord.' if PASSWORD_ONLY or not external else 'Controleer je inloggegevens en eventuele verificatiecode.'
             elif user:
                 with db:
                     if not external and admin and user=='planner' and op in ('enroll','confirm','disable'):
@@ -586,12 +590,12 @@ def app(e,start):
         return f'<form method=post><input type=hidden name=csrf value="{csrf}"><input type=hidden name=op value="{op}">{fields}<button>{button}</button></form>'
     creds='<label>Naam<input required maxlength=40 name=n></label><label>Wachtwoord · minimaal 12 tekens<input type=password required minlength=12 name=p></label>'
     otp='<label>Authenticatorcode (alleen planner)<input name=otp inputmode=numeric autocomplete=one-time-code pattern="[0-9]{6}"></label>'
-    if not user and external:creds+=otp
+    if not user and external and not PASSWORD_ONLY:creds+=otp
     if not user:return reply(out+'<section><h2>Inloggen</h2>'+form('login',creds,'Inloggen')+'</section>')
     out+=f'<section>{h(user)} · '+('Planner' if admin else 'Mijn diensten')+form('exit','','Uitloggen')+'</section>'
     if admin and user=='planner' and not external:
         if enabled():
-            panel='<b>Internettoegang ingeschakeld · planner met authenticator</b>'+form('disable','','Internettoegang uitschakelen')
+            panel=('<b>Internettoegang ingeschakeld · planner alleen met wachtwoord</b>' if PASSWORD_ONLY else '<b>Internettoegang ingeschakeld · planner met authenticator</b>')+form('disable','','Internettoegang uitschakelen')
         else:
             panel='<b>Internettoegang uit</b>'+form('enroll','','Authenticator koppelen')
             secret,until=pending.get(sid,('',0))
