@@ -259,6 +259,7 @@ def month(e,start,params,csrf,personal=None):
                 if key:q('update shifts set name=?,d=?,a=?,b=? where id=?',(n,d,a,b,key))
                 else:q("insert into shifts(name,d,a,b,role) values(?,?,?,?,'Lunchroom')",(n,d,a,b))
             return respond(json.dumps(rows()),typ='application/json')
+        except sqlite3.IntegrityError:return respond('Dienst met geregistreerde uren of afgesloten maand.','409 Conflict')
         except (ValueError,TypeError,KeyError,OverflowError):return respond('Controleer datum en tijden. Gebruik kwartieren.','400 Bad Request')
     if 'ics' in params:
         lines=['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Verkeerstoren//Lunchroom//NL','CALSCALE:GREGORIAN']
@@ -855,16 +856,144 @@ nav.dock{display:none}
 @media screen and (max-width:760px){
 body:has(.dock){padding-bottom:calc(84px + env(safe-area-inset-bottom))}
 nav.dock{position:fixed;inset:auto 0 0;z-index:90;background:white;display:flex;flex-wrap:nowrap;gap:0;box-shadow:0 -4px 16px #24302116;padding:0 0 env(safe-area-inset-bottom)}
-nav.dock a{display:grid;justify-items:center;gap:4px;flex:1;background:white;color:#43573e;border:0;border-top:3px solid transparent;border-radius:0;font:600 12px system-ui;padding:9px 1px;text-decoration:none}
+nav.dock a{display:grid;justify-items:center;gap:4px;flex:1;background:white;color:#43573e;border:0;border-top:3px solid transparent;border-radius:0;font:600 11px system-ui;padding:9px 0;text-decoration:none}
 nav.dock a[aria-current]{background:#edf2eb;border-color:#f4586e}
 .dock svg{width:22px;height:22px}
 input,select{font-size:16px}
 }
 </style>"""
+# Uren houden de originele dienst intact, ook bij wijzigen via het maandblad.
+with db:
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS worked(sid INTEGER PRIMARY KEY,a TEXT,b TEXT,pause INTEGER,status TEXT,rev INTEGER);
+    CREATE TABLE IF NOT EXISTS sealed(ym TEXT PRIMARY KEY,stamp TEXT);
+    CREATE TABLE IF NOT EXISTS hours_log(sid INTEGER,actor TEXT,stamp TEXT,action TEXT,a TEXT,b TEXT,pause INTEGER);
+    """)
+    for event in ('insert','update','delete'):
+        rules=[]
+        if event!='insert':rules+=['exists(select 1 from worked where sid=old.id)','exists(select 1 from sealed where ym=substr(old.d,1,7))']
+        if event!='delete':rules+=['exists(select 1 from sealed where ym=substr(new.d,1,7))']
+        q(f"""create trigger if not exists hours_{event} before {event} on shifts
+        when {' or '.join(rules)} begin select raise(abort,'Uren vastgelegd'); end""")
+
+def elapsed(a,b):
+    def minute(t):return int(t[:2])*60+int(t[3:])
+    return minute(b)-minute(a)
+def duration(t):return f'{t//60}:{t%60:02}'
+def hour_rows(ym,user,admin):
+    return list(q("""select s.id,s.name,s.d,s.a,s.b,w.a,w.b,w.pause,coalesce(w.status,'Open'),coalesce(w.rev,0)
+    from shifts s left join worked w on s.id=w.sid where s.d like ? and (? or s.name=?) order by s.d,s.a,s.name""",(ym+'-%',admin,user)))
+def hour_totals(rows):
+    totals={}
+    for _,n,d,a,b,x,y,p,state,_ in rows:
+        t=totals.setdefault(n,[0,0,0])
+        t[0]+=elapsed(a,b)
+        if state in ('Ingediend','Akkoord'):
+            t[1]+=elapsed(x,y)-p
+            if state=='Akkoord':t[2]+=elapsed(x,y)-p
+    return totals
+def payroll(rows,ym):
+    import io,xlsxwriter
+    buf=io.BytesIO()
+    with xlsxwriter.Workbook(buf,{'in_memory':True,'strings_to_formulas':False,'strings_to_urls':False}) as book:
+        head=book.add_format({'bold':1,'font_color':'white','bg_color':'#52684d'})
+        def sheet(title,labels):
+            ws=book.add_worksheet(title)
+            ws.set_column(0,len(labels)-1,21)
+            ws.freeze_panes(1,1)
+            ws.write_row(0,0,labels,head)
+            return ws
+        totals=sheet(ym,['Medewerker','Gepland (uur)','Akkoord (min)','Uitbetalen (uur)'])
+        for i,(name,(plan,_,paid)) in enumerate(sorted(hour_totals(rows).items()),1):
+            totals.write_row(i,0,[name,plan/60,paid,paid/60])
+        details=sheet('Diensten',['Medewerker','Datum','Gepland van','Gepland tot','Begin','Einde','Pauze (min)','Netto (min)','Status'])
+        for i,(_,n,d,a,b,x,y,p,state,_) in enumerate(rows,1):
+            details.write_row(i,0,[n,d,a,b,x,y,p,elapsed(x,y)-p,state])
+    return buf.getvalue()
+
+def hours_page(e,start,reply,user,admin,csrf,params):
+    ym=params['uren'][0]
+    if not re.fullmatch(r'20[0-9]{2}-(0[1-9]|1[0-2])',ym):return reply('Ongeldige maand','400 Bad Request')
+    first=date.fromisoformat(ym+'-01')
+    now=localminute()
+    def closed():return bool(q('select 1 from sealed where ym=?',(ym,)).fetchone())
+    def ready(rows):return ym<now[:7] and rows and all(r[8]=='Akkoord' for r in rows)
+    if e['REQUEST_METHOD']=='POST':
+        try:
+            size=int(e.get('CONTENT_LENGTH') or 0)
+            if not 0<size<4096 or e.get('HTTP_SEC_FETCH_SITE')=='cross-site':raise ValueError
+            f={k:v[0] for k,v in parse_qs(e['wsgi.input'].read(size).decode()).items()}
+            if f['csrf']!=csrf:return reply('Herlaad de pagina','403 Forbidden')
+            with db:
+                q('begin immediate')
+                if closed():raise ValueError
+                rows=hour_rows(ym,user,admin)
+                action=f['action']
+                if action=='sluit' and admin and ready(rows) and f.get('zeker')=='ja':
+                    q('insert into sealed values(?,?)',(ym,now))
+                else:
+                    key=int(f['id'])
+                    _,n,d,a,b,x,y,p,state,rev=next(r for r in rows if r[0]==key)
+                    if rev!=int(f['rev']) or d+' '+b>now:raise ValueError
+                    if action=='bevestig' and not admin and state!='Akkoord':
+                        if f['plan']!=d+a+b:raise ValueError
+                        x,y,p=f['a'],f['b'],int(f['pause'])
+                        if not all(re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]',t) for t in (x,y)):raise ValueError
+                        if d+' '+y>now or not (0<=p<elapsed(x,y) or (x==y and p==0)):raise ValueError
+                        if x!=y and q("""select 1 from worked w join shifts s on s.id=w.sid where s.name=? and s.d=? and w.sid<>? and w.a<>w.b and w.a<? and w.b>? and w.status!='Teruggestuurd'""",(n,d,key,y,x)).fetchone():
+                            return reply('<p>Deze tijden overlappen een andere registratie.</p><a href="?uren='+ym+'">Terug</a>','409 Conflict')
+                        state='Ingediend'
+                    elif admin and action=='akkoord' and state=='Ingediend':state='Akkoord'
+                    elif admin and action=='terug' and state in ('Ingediend','Akkoord'):state='Teruggestuurd'
+                    else:raise ValueError
+                    q('insert or replace into worked values(?,?,?,?,?,?)',(key,x,y,p,state,rev+1))
+                    q('insert into hours_log values(?,?,?,?,?,?,?)',(key,user,now,state,x,y,p))
+            return reply('','303 See Other',[('Location','?uren='+ym+'&ok=1'+('#dienst'+str(key) if action!='sluit' else ''))])
+        except (ValueError,KeyError,StopIteration,sqlite3.IntegrityError):
+            return reply(f'<p>Niet opgeslagen. Controleer tijden, pauze en de actuele status.</p><a href="?uren={ym}">Terug naar uren</a>','409 Conflict')
+    locked=closed()
+    rows=hour_rows(ym,user,admin)
+    if 'excel' in params:
+        if not admin or not locked:return reply('Alleen voor de planner na afsluiting','403 Forbidden')
+        data=payroll(rows,ym)
+        start('200 OK',[('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),('Cache-Control','no-store'),('Content-Disposition',f'attachment; filename="Uren-{ym}.xlsx"')])
+        return [data]
+    def form(action,text,body=''):
+        return f'<form method=post><input type=hidden name=csrf value="{csrf}"><input type=hidden name=action value="{action}">{body}<button>{text}</button></form>'
+    title='Uren controleren' if admin else 'Mijn uren'
+    out=f"""<section><h2>{title} · {first:%m-%Y}</h2><nav><a href="?uren={first-timedelta(days=1):%Y-%m}">← Vorige</a><a href="?uren={now[:7]}">Deze maand</a><a href="?uren={first+timedelta(days=32):%Y-%m}">Volgende →</a><a href="?week={now[:10]}">Rooster</a></nav>"""
+    if 'ok' in params:out+='<p>Opgeslagen</p>'
+    if not rows:return reply(out+'<p>Geen diensten in deze maand.</p></section>')
+    out+='<p>Uren en minuten · bevestigd en akkoord zijn exclusief onbetaalde pauzes. Akkoord telt mee voor uitbetaling.</p>'
+    for n,(plan,submitted,paid) in sorted(hour_totals(rows).items()):
+        out+=f'<main><b>{h(n)}</b> · gepland {duration(plan)} · bevestigd {duration(submitted)} · akkoord {duration(paid)}</main>'
+    if locked:
+        out+='<p>Maand afgesloten</p>'
+        if admin:out+=f'<nav><a href="?uren={ym}&excel=1">Excel voor salarisadministratie ↓</a></nav>'
+    elif admin:
+        if ready(rows):
+            out+=form('sluit','Maand afsluiten','<label><input required type=checkbox name=zeker value=ja>Alle uren gecontroleerd. De diensten en uren worden definitief vergrendeld.</label>')
+        else:out+='<p>Afsluiten en Excel-export zijn beschikbaar na de maand zodra alle diensten akkoord zijn.</p>'
+    else:out+='<p>Bevestig na de dienst je werkelijke tijden. Vul alleen onbetaalde pauzeminuten in. Geen uren gewerkt? Vul dezelfde begin- en eindtijd in en 0 minuten pauze.</p>'
+    out+='</section>'
+    for key,n,d,a,b,x,y,p,state,rev in rows:
+        fields=f'<input type=hidden name=id value={key}><input type=hidden name=rev value={rev}>'
+        out+=f'<section id="dienst{key}"><b>{d[8:]}-{d[5:7]} · {h(n)}</b> · {state}<br>Gepland {a}–{b}'
+        if x:out+=f'<p>Opgegeven {x}–{y} · pauze {p} min · netto <b>{duration(elapsed(x,y)-p)}</b></p>'
+        if not locked and d+' '+b<=now:
+            if not admin and state!='Akkoord':
+                out+=form('bevestig','Uren bevestigen' if not x else 'Opnieuw indienen',fields+f"""<input type=hidden name=plan value="{d+a+b}"><label>Begin<input required type=time name=a value="{x or a}"></label><label>Einde<input required type=time name=b value="{y or b}"></label><label>Pauze (min)<input required type=number min=0 max=1439 name=pause value="{p or 0}"></label>""")
+            if admin and state=='Ingediend':out+=form('akkoord','Goedkeuren',fields)
+            if admin and state in ('Ingediend','Akkoord'):out+='<details><summary>Correctie nodig?</summary>'+form('terug','Terug naar medewerker',fields)+'</details>'
+        elif not locked:out+='<p>Beschikbaar na de geplande eindtijd.</p>'
+        out+='</section>'
+    return reply(out)
+
+
 def dock(e):
     today=localminute()[:10]
     args=parse_qs(e['QUERY_STRING'])
-    active=next((k for k in ('blad','bezetting','team','mijn','beschikbaar') if k in args),'week')
+    active=next((k for k in ('uren','blad','bezetting','team','mijn','beschikbaar') if k in args),'week')
     ym=args.get(active,[today])[0][:7]
     if not re.fullmatch(r'20[0-9]{2}-(0[1-9]|1[0-2])',ym):ym=today[:7]
     planner=e['planner']
@@ -873,6 +1002,7 @@ def dock(e):
     if planner:links.append(('bezetting','Analyse jan','M4 20V12M12 20V4M20 20V8'))
     else:links.extend([('team','Team','M3 20V17Q3 13 9 13T15 17V20M6 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0M16 5Q21 8 16 11M17 14Q21 14 21 20'),('beschikbaar','Beschikbaar','M3 12L9 18L21 5')])
     s='<nav class="dock" aria-label="Roostermenu">'
+    links.append(('uren','Uren','M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0 -20M12 6V12L16 15'))
     for key,label,path in links:
         value={'week':today,'bezetting':'1'}.get(key,ym)
         mark=' aria-current="page"' if key==active else ''
@@ -922,6 +1052,7 @@ def serve(e,start):
     if user:e["planner"]=bool(admin)
     csrf=hashlib.sha256((globals()['csrf']+sid).encode()).hexdigest() if external and user else globals()['csrf']
     params=parse_qs(e['QUERY_STRING'])
+    if 'uren' in params and user:return hours_page(e,start,reply,user,admin,csrf,params)
     if 'beschikbaar' in params and user and not admin:
         ym=params['beschikbaar'][0]
         if not re.fullmatch(r'20[0-9]{2}-(?:0[1-9]|1[0-2])',ym):return reply('Ongeldige maand','400 Bad Request')
@@ -1066,6 +1197,7 @@ def serve(e,start):
         creds+='<label class="keep"><input type=checkbox name=remember>Ingelogd blijven op dit apparaat</label><span>Alleen op je eigen toestel · 90 dagen voor medewerkers, 7 dagen voor de planner.</span>'
     if not user:return reply(out+'<section class="signin"><!--badge--><h2>Inloggen</h2>'+form('login',creds,'Inloggen')+'</section>')
     out+=f'<section>{h(user)} · '+('Planner' if admin else 'Mijn diensten')+form('exit','','Uitloggen')+'</section>'
+    out+=f'<nav><a href="?uren={localminute()[:7]}">Urenregistratie</a></nav>'
     if admin and not external:
         if MAIL:
             status=(q('select info from mailstatus where id=1').fetchone() or ('Geen verzending geregistreerd',))[0]
@@ -1109,6 +1241,8 @@ def serve(e,start):
         for key,n,a,b,role in rows:
             total+=int(b[:2])*60+int(b[3:])-int(a[:2])*60-int(a[3:])
             out+=f'<main>{a} – {b} &nbsp; <b>{h(n)}</b> · {h(role)} '+('⚠ Verhinderd ' if unavailable(n,d,a,b) else '')
+            if d+' '+b<=localminute():
+                out+=f'<a href="?uren={d[:7]}#dienst{key}">Uren</a>'
             if d+' '+a>localminute() and not q('select 1 from offers where shift_id=?',(key,)).fetchone():
                 out+=form('offer',f'<input type=hidden name=id value="{key}">','Ter overname aanbieden' if admin else 'Aanbieden voor overname of ruil')
             if admin:
