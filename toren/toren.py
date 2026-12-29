@@ -169,7 +169,55 @@ def import_wages(e,start):
         logging.warning('Aantal ingelezen tarieven %d',len(rows))
         return end('200 OK')
     except (ValueError,TypeError,KeyError,sqlite3.IntegrityError):return end('400 Bad Request')
-def month(e,start,params,csrf):
+def team_month(user,first,last,team):
+    ym=str(first)[:7]
+    mode='team' if team else 'mijn'
+    title='Teamrooster' if team else 'Mijn maand'
+    months='januari februari maart april mei juni juli augustus september oktober november december'.split()
+    out="""<style>
+    .cal{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:5px;margin:12px 0}
+    .cal>div{background:white;border-radius:8px;min-height:110px;padding:7px;overflow-wrap:anywhere}
+    .cal .today{box-shadow:inset 0 0 0 2px #007067}
+    .cal a{padding:0;background:none;color:#163849;display:block;font-weight:bold}
+    .cal span{display:block;font-size:13px;border-radius:5px;padding:5px;margin-top:4px;background:#edf2f5}
+    .cal .own{background:#d2f3df;color:#11573a}.cal .off{background:#ffd9df;color:#7a1535}
+    .cal .open{background:#dbeaff;color:#174878}.cal .transfer{background:#ffdfaf;color:#663900}
+    @media(max-width:850px){.cal{grid-template-columns:1fr}.cal>div{grid-column:1!important;min-height:0}.cal span{font-size:15px}}
+    </style>"""
+    today=localminute()[:10]
+    prev=str(first-timedelta(days=1))[:7]
+    after=str(last+timedelta(days=1))[:7]
+    out+=f'<section><h2>{title} · {months[first.month-1]} {first.year}</h2><nav><a href="?{mode}={prev}">← Vorige</a><a href="?{mode}={today[:7]}">Deze maand</a><a href="?{mode}={after}">Volgende →</a></nav>'
+    focus=today if today.startswith(ym) else str(first)
+    out+=f'<nav><a href="?week={focus}">Mijn week</a><a href="?mijn={ym}">Mijn maand</a><a href="?team={ym}">Teamrooster</a><a href="?mijn={ym}&amp;ics=1">Eigen agenda ↓ .ics</a></nav>'
+    days={str(first+timedelta(days=i)):[] for i in range(last.day)}
+    minutes=count=0
+    for name,d,a,b in q('select name,d,a,b from shifts where d between ? and ? order by d,a,b,name',(str(first),str(last))):
+        own=name==user
+        if own:
+            count+=1
+            minutes+=int((units(b)-units(a))*15)
+        if own or team:
+            css='own' if own else 'colleague'
+            who='Jij' if own else h(name)
+            days[d].append(f'<span class="{css}"><b>{who}</b> {a}–{b}</span>')
+    for d, in q('select d from away where name=? and d between ? and ?',(user,str(first),str(last))):
+        days[d].append('<span class="off">Jij bent verhinderd</span>')
+    for d,a,b,owner in q("select d,a,b,owner from offers where d between ? and ? and d||' '||a>? order by d,a",(str(first),str(last),localminute())):
+        if not team and owner!=user:continue
+        css='transfer' if owner else 'open'
+        label='Ter overname' if owner else 'Open dienst'
+        days[d].append(f'<span class="{css}">{label} {a}–{b}</span>')
+    out+=f'<p><b>{h(user)} · {count} eigen diensten · {minutes//60} uur en {minutes%60} minuten</b></p><p>Kies een datum om de week te openen of je in te schrijven. De agenda-export bevat alleen je eigen diensten voor deze maand.</p></section><div class="cal">'
+    for d,entries in days.items():
+        dt=date.fromisoformat(d)
+        weekday='Ma Di Wo Do Vr Za Zo'.split()[dt.weekday()]
+        pos=f' style="grid-column:{first.weekday()+1}"' if dt==first else ''
+        cls='today' if d==today else ''
+        out+=f'<div class="{cls}"{pos}><a href="?week={d}">{weekday} {dt.day}</a>'+(''.join(entries) or ('Geen diensten' if team else 'Vrij'))+'</div>'
+    return out+'</div>'
+
+def month(e,start,params,csrf,personal=None):
     import calendar
     def respond(body,status='200 OK',typ='text/html',extra=[]):
         start(status,[('Content-Type',typ+'; charset=utf-8'),('Cache-Control','no-store'),('Content-Security-Policy',"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'; connect-src 'self'")]+extra)
@@ -216,6 +264,7 @@ def month(e,start,params,csrf):
         lines=['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Verkeerstoren//Lunchroom//NL','CALSCALE:GREGORIAN']
         stamp=time.strftime('%Y%m%dT%H%M%SZ',time.gmtime())
         for key,n,d,a,b in rows():
+            if personal is not None and n!=personal:continue
             title=n.replace(chr(92),chr(92)*2).replace(';',r'\;').replace(',',r'\,').replace('\r',' ').replace('\n',' ')
             t=d.replace('-','')+'T'
             lines+=['BEGIN:VEVENT',f'UID:lunchroom-{key}@toren.local','DTSTAMP:'+stamp,'DTSTART:'+t+a.replace(':','')+'00','DTEND:'+t+b.replace(':','')+'00','SUMMARY:'+title+' · Lunchroom','CLASS:PRIVATE','END:VEVENT']
@@ -636,6 +685,18 @@ def app(e,start):
             if sessions[k][2]<now:sessions.pop(k,None)
     csrf=hashlib.sha256((globals()['csrf']+sid).encode()).hexdigest() if external and user else globals()['csrf']
     params=parse_qs(e['QUERY_STRING'])
+    if 'team' in params or 'mijn' in params:
+        if not user:return reply('<a href="?">Log eerst in</a>','403 Forbidden')
+        if e['REQUEST_METHOD'] not in ('GET','HEAD'):return reply('Alleen lezen','405 Method Not Allowed')
+        team='team' in params
+        ym=params['team' if team else 'mijn'][0]
+        if not re.fullmatch(r'20[0-9]{2}-(?:0[1-9]|1[0-2])',ym):return reply('Ongeldige maand','400 Bad Request')
+        first=date.fromisoformat(ym+'-01')
+        last=(first+timedelta(days=32)).replace(day=1)-timedelta(days=1)
+        if 'ics' in params:
+            if team:return reply('Alleen eigen agenda beschikbaar','403 Forbidden')
+            return month(e,start,{'blad':[ym],'ics':['1']},csrf,personal=user)
+        return reply(team_month(user,first,last,team))
     if 'blad' in params:
         if not (user=='planner' and admin):return reply('Log in als planner','403 Forbidden')
         return month(e,start,params,csrf)
@@ -752,6 +813,9 @@ def app(e,start):
             count=q('select count(*) from notices').fetchone()[0]
             out+='<section><b>E-mailmeldingen planner</b><p>'+h(status)+f' · {count} in wachtrij</p>'+form('mail_test','','Testmail versturen')+'</section>'
         else:out+='<section>E-mailmeldingen uit · stel mail_afzender, mail_planner en mail_wachtwoord in bij de appconfiguratie.</section>'
+    if not admin:
+        ym=str(m+timedelta(days=3))[:7]
+        out+=f'<section><nav><a href="#week">Mijn week</a><a href="?mijn={ym}">Mijn maand</a><a href="?team={ym}">Teamrooster</a></nav></section>'
     out+=offer_panel(user,admin,form)
     if admin and user=='planner' and not external:
         if enabled():
@@ -769,7 +833,7 @@ def app(e,start):
         out+='</nav><p>Voorlopige diensten · opties tellen niet mee. Wijzigingen worden direct bewaard. De uurbezetting volgt bij opnieuw openen.</p></section>'
         if not SEED:out+='<p>Geen roosterbestand geladen.</p>'
         elif not q("select 1 from imports where source='jan27'").fetchone():out+='<p>Januari niet geïmporteerd wegens bestaande diensten of een gelijknamig account. Controleer de planning.</p>' 
-    out+=f'<h2>Week {m.isocalendar()[1]} · {m:%d-%m-%Y}</h2><nav><a href="?week={m-timedelta(days=7)}">← Vorige</a><a href="?week={date.today()}">Vandaag</a><a href="?week={m+timedelta(days=7)}">Volgende →</a></nav>'
+    out+=f'<h2 id="week">Week {m.isocalendar()[1]} · {m:%d-%m-%Y}</h2><nav><a href="?week={m-timedelta(days=7)}">← Vorige</a><a href="?week={date.today()}">Vandaag</a><a href="?week={m+timedelta(days=7)}">Volgende →</a></nav>'
     if admin:
         opts=''.join('<option>'+h(n)+'</option>' for n, in q('select name from people union select name from roster_names order by name'))
         out+='<section><details><summary>Account aanmaken · dezelfde naam koppelt bestaande diensten</summary>'+form('add',creds,'Account maken')+'</details></section>'
