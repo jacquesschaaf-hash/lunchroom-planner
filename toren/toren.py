@@ -279,14 +279,15 @@ def month(e,start,params,csrf,personal=None):
                 out+=ch
             out+='\r\n'
         return respond(out,typ='text/calendar',extra=[('Content-Disposition',f'attachment; filename="Lunchroom-{ym}.ics"')])
-    wages=[v for v, in q('select cents from jan_wages')]
+    rates=dict(q('select name,cents from jan_wages'))
+    wages=list(rates.values())
     estimate={}
     if ym=='2027-01':
         for i in range(last.day):
             d=first+timedelta(days=i)
             peers=[sum(v) for k,v in HIST.items() if date.fromisoformat(k).weekday()==d.weekday()]
             if peers:estimate[str(d)]=round(statistics.mean(peers))
-    budget={'avg':(sum(wages)*2+len(wages))//(2*len(wages)) if wages else None,
+    budget={'rates':list(rates.items()),'avg':(sum(wages)*2+len(wages))//(2*len(wages)) if wages else None,
             'rate':(q('select surcharge from budget_settings where ym=?',(ym,)).fetchone() or (30,))[0],
             'manual':dict(q('select d,cents from budget_sales where d between ? and ?',(str(first),str(last)))),
             'estimate':estimate}
@@ -305,7 +306,7 @@ SHEET=r"""<!doctype html><html lang=nl><meta charset=utf-8><meta name=viewport c
 .badge{padding:3px 7px;border-radius:5px;display:inline-block;font-weight:650;color:#183346}
 .good{background:#bcebd7}.fair{background:#ffef97}.warn{background:#ffc487}.high{background:#ffb6bc}.na{background:#e8eff2}
 #weeks{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}#rate{width:75px}#sales{width:120px}
-</style><section id=finance><div id=ratio></div><div id=weeks></div>
+</style><section id=finance><label style="display:inline-flex;gap:8px;align-items:center;margin-bottom:8px">Rekenen met <select id=wageMode><option value=individual>Individuele uurlonen</option><option value=average>Gemiddeld uurloon</option></select></label><div id=ratio></div><p id=saving aria-live=polite></p><div id=weeks></div>
 <details><summary style="margin-top:10px">Financiële norm · berekening en instellingen</summary>
 <p><span class="badge good">≤ 30%</span> <span class="badge fair">tot 35%</span> <span class="badge warn">tot 45%</span> <span class="badge high">boven 45%</span></p>
 <p id=method></p>
@@ -351,20 +352,40 @@ $('form').onsubmit=async e=>{
  }catch{$('error').textContent='Controleer de verbinding en vernieuw het maandblad.'}finally{$('save').disabled=false}
 }
 const eur=c=>c==null?'—':(c/100).toLocaleString('nl-NL',{style:'currency',currency:'EUR'})
+const hourlyRates=new Map(budget.rates)
+let individual=true
+$('wageMode').value='individual'
+$('wageMode').onchange=e=>{
+ const keepRate=$('rate').value,keepSales=$('sales').value
+ individual=e.target.value==='individual'
+ render()
+ $('rate').value=keepRate;$('sales').value=keepSales
+}
 function totals(list){
  let ds=[...new Set(list.map(r=>r[2]))],values=ds.map(d=>budget.manual[d]??budget.estimate[d])
  let missing=values.filter(x=>x==null).length
  let revenue=missing||!ds.length?null:values.reduce((a,b)=>a+b,0)
- let quarters=list.reduce((s,r)=>s+q(r[4])-q(r[3]),0)
- let cost=budget.avg==null?null:Math.round(quarters*budget.avg*(100+budget.rate)/400)
+ let quarters=0,weighted=0,fallback=0
+ for(const [,name,,a,b] of list){
+  const length=q(b)-q(a),rate=hourlyRates.get(name)
+  quarters+=length
+  if(rate==null)fallback+=length
+  weighted+=length*(rate??budget.avg)
+ }
+ const loaded=v=>budget.avg==null?null:Math.round(v*(100+budget.rate)/400)
+ const baseline=loaded(quarters*budget.avg),scheduled=loaded(weighted)
+ const cost=individual?scheduled:baseline
  let target=revenue==null?null:Math.round(revenue*.35)
  let pct=revenue>0&&cost!=null?100*cost/revenue:null
  let color=pct==null?(revenue===0&&cost>0?'high':'na'):pct<=30?'good':pct<=35?'fair':pct<=45?'warn':'high'
  let text=!ds.length?'Geen diensten':cost==null?'Loon ontbreekt':missing?missing+'× omzet ontbreekt':revenue===0?'€ 0 omzet':pct.toLocaleString('nl-NL',{maximumFractionDigits:2})+'%'
- return {revenue,cost,target,badge:'<span class="badge '+color+'">'+text+'</span>'}
+ return {revenue,cost,target,baseline,scheduled,fallback,badge:'<span class="badge '+color+'">'+text+'</span>'}
 }
 function finance(list){
- let {revenue,cost,target,badge}=totals(list)
+ let {revenue,cost,target,badge,baseline,scheduled,fallback}=totals(list)
+ const delta=baseline-scheduled
+ $('saving').hidden=!list.length||baseline==null
+ $('saving').textContent=(delta===0?'Individuele tarieven gelijk aan de gemiddelde kosten':(delta>0?'Besparing':'Meerkosten')+' t.o.v. gemiddeld uurloon: '+eur(Math.abs(delta)))+' · '+(individual?'Bij gemiddeld uurloon '+eur(baseline):'Bij individuele uurlonen '+eur(scheduled))+(fallback?' · Tarief ontbreekt voor '+(fallback/4).toLocaleString('nl-NL')+' u, gerekend met het gemiddelde.':'')
  let gap=target==null||cost==null?'': ' · <b>'+eur(Math.abs(target-cost))+(target>=cost?' ruimte':' boven budget')+'</b>'
  $('ratio').innerHTML='<b>Personeel · '+(day?label(day):'maand')+'</b> '+badge+' · Kosten '+eur(cost)+' · Omzet excl. btw '+eur(revenue)+' · Budget 35% '+eur(target)+gap
  let weeks={}
@@ -374,7 +395,7 @@ function finance(list){
   ;(weeks[w]??=[]).push(r)
  }
  $('weeks').innerHTML=day?'':Object.entries(weeks).sort((a,b)=>a[1][0][2].localeCompare(b[1][0][2])).map(([w,r])=>' <span>Week '+w+' '+totals(r).badge+'</span>').join('')
- $('method').textContent='Gemiddeld bruto-uurloon '+eur(budget.avg)+' voor alle geplande uren, ook buiten de openingstijden. Inclusief '+budget.rate+'% opslag komt dat op '+eur(budget.avg==null?null:Math.round(budget.avg*(100+budget.rate)/100))+' per uur. '+(ym==='2027-01'?'Automatische omzet is het gemiddelde van dezelfde weekdag in januari 2026, 10–17 uur. ':'Geen automatische omzet voor deze maand. ')+(day?(budget.manual[day]!=null?'Eigen dagomzet gebruikt.':''):'Eigen dagomzetten hebben voorrang.')
+ $('method').textContent=(individual?'Per dienst geldt het bruto-uurloon van de ingeplande medewerker. Bij ontbrekend tarief geldt het gemiddelde van ':'Gemiddeld bruto-uurloon voor alle diensten: ')+eur(budget.avg)+'. Alle geplande uren tellen mee, inclusief uren buiten openingstijd. Beide berekeningen gebruiken '+budget.rate+'% werkgeversopslag. '+(ym==='2027-01'?'Automatische omzet is het gemiddelde van dezelfde weekdag in januari 2026, 10–17 uur. ':'Geen automatische omzet voor deze maand. ')+(day?(budget.manual[day]!=null?'Eigen dagomzet gebruikt.':''):'Eigen dagomzetten hebben voorrang.')
  $('rate').value=budget.rate;$('daily').hidden=!day
  $('sales').disabled=!day;$('sales').value=budget.manual[day]==null?'':(budget.manual[day]/100).toFixed(2)
 }
