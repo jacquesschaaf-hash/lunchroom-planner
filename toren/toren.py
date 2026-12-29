@@ -502,6 +502,55 @@ def ranking(k,d,a,b):
     left join shifts s on s.id=t.shift_id and s.name=t.name and s.d||' '||s.b<=?
     where a.offer=? group by a.id order by total desc,a.id""",(localminute(),k))
     return [(i,n,total,eligible(n,d,a,b)) for i,n,total in rows]
+import ssl,smtplib
+from email.message import EmailMessage
+def mailsettings():
+    config=json.loads((root/'options.json').read_text())
+    sender,recipient,password=[config.get(k) or '' for k in ('mail_afzender','mail_planner','mail_wachtwoord')]
+    if password and all(re.fullmatch(r'[A-Za-z0-9._+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}',x) for x in (sender,recipient)):
+        return sender,recipient,password
+MAIL=mailsettings()
+with db:
+    q("create table if not exists notices(id integer primary key autoincrement, recipient text, body text, queued integer, due integer, attempts integer default 0)")
+    q("create table if not exists mailstatus(id integer primary key, info text)")
+def notify_planner(event,user,d,slot=''):
+    if not MAIL:return
+    day=date.fromisoformat(d)
+    if not slot:
+        slot=', '.join(a+'–'+b for a,b in q('select a,b from shifts where name=? and d=? order by a',(user,d)))
+        if slot and event=='Verhinderd':event='Verhinderd · dienst staat nog ingepland'
+    body=f'{event} · {user} · {day:%d-%m-%Y} {slot}\nhttps://rooster.deverkeerstoren.nl/?week={day}'
+    now=int(time.time())
+    q('insert into notices(recipient,body,queued,due) values(?,?,?,?)',(MAIL[1],body,now,now+10))
+def mailbatch(conn):
+    sender,recipient,password=MAIL
+    now=int(time.time())
+    with conn:
+        conn.execute('delete from notices where recipient<>? or queued<?',(recipient,now-86400))
+    batch=conn.execute('select id,body,attempts from notices where due<=? order by id limit 40',(now,)).fetchall()
+    if not batch:return
+    msg=EmailMessage()
+    msg['From']=sender
+    msg['To']=recipient
+    msg['Subject']='De Verkeerstoren · roostermelding'
+    msg.set_content('Wijzigingen voor de planner\n\n'+'\n\n'.join(x[1] for x in batch)+'\n\nControleer het actuele rooster voordat je een dienst toewijst.')
+    try:
+        with smtplib.SMTP_SSL('send.one.com',465,timeout=18,context=ssl.create_default_context()) as server:
+            server.login(sender,password)
+            server.send_message(msg)
+        status='Geaccepteerd door mailserver'
+        with conn:conn.executemany('delete from notices where id=?',[(x[0],) for x in batch])
+    except (OSError,smtplib.SMTPException,UnicodeError) as err:
+        status='Verzending mislukt ('+type(err).__name__+'). Nieuwe poging volgt binnen een uur, maximaal 24 uur.'
+        with conn:conn.executemany('update notices set attempts=attempts+1,due=? where id=?',[(now+min(3600,60*2**min(n,6)),i) for i,_,n in batch])
+    with conn:conn.execute('insert or replace into mailstatus values(1,?)',(localminute()+' · '+status,))
+def mailworker():
+    with sqlite3.connect(root/'rooster.db',timeout=10) as conn:
+        while True:
+            try:mailbatch(conn)
+            except Exception as exc:logging.warning('Mailwachtrij %s',type(exc).__name__)
+            time.sleep(20)
+
 def offer_action(op,f,user,admin):
     q('BEGIN IMMEDIATE')
     now=localminute()
@@ -515,6 +564,7 @@ def offer_action(op,f,user,admin):
         s=q('select name,d,a,b from shifts where id=?',(k,)).fetchone()
         if not s or (not admin and s[0]!=user) or s[1]+' '+s[2]<=now:raise ValueError
         q('insert into offers(shift_id,owner,d,a,b) values(?,?,?,?,?)',(k,*s))
+        if not admin:notify_planner('Dienst aangeboden',user,s[1],s[2]+'–'+s[3])
         return s[1]
     row=q('select shift_id,owner,d,a,b from offers where id=?',(k,)).fetchone()
     if not row:raise ValueError
@@ -525,7 +575,7 @@ def offer_action(op,f,user,admin):
     elif op=='apply' and not admin and user!=owner and eligible(user,d,a,b):
         q('insert into applicants(offer,name) values(?,?)',(k,user))
     elif op=='withdraw' and not admin:
-        q('delete from applicants where offer=? and name=?',(k,user))
+        if not q('delete from applicants where offer=? and name=?',(k,user)).rowcount:raise ValueError
     elif op=='assign' and admin:
         valid=[x for x in ranking(k,d,a,b) if x[3]]
         if not valid or valid[0][0]!=int(f['candidate']):raise ValueError
@@ -537,6 +587,7 @@ def offer_action(op,f,user,admin):
             q("insert into shifts(name,d,a,b,role) values(?,?,?,?,'Lunchroom')",(name,d,a,b))
         q('delete from offers where id=?',(k,))
     else:raise ValueError
+    if not admin:notify_planner({'apply':'Ingeschreven','withdraw':'Inschrijving ingetrokken','close_offer':'Aanbod ingetrokken'}[op],user,d,a+'–'+b)
     return d
 def offer_panel(user,admin,form):
     now=localminute()
@@ -657,6 +708,8 @@ def app(e,start):
                     elif op in ('vacancy','offer','close_offer','apply','withdraw','assign'):
                         target=date.fromisoformat(offer_action(op,f,user,admin))
                         m=target-timedelta(days=target.weekday())
+                    elif op=='mail_test' and admin and not external and MAIL:
+                        notify_planner('Testbericht','planner',localminute()[:10],'E-mail ingesteld')
                     elif op=='exit':
                         sessions.pop(sid,None)
                         return redirect('')
@@ -666,8 +719,10 @@ def app(e,start):
                         d=date.fromisoformat(f['d'])
                         if not 2000<=d.year<=2100:raise ValueError
                         m=d-timedelta(days=d.weekday())
-                        if op=='away':q('insert or ignore into away values(?,?)',(user,str(d)))
-                        elif op=='free':q('delete from away where name=? and d=?',(user,str(d)))
+                        if op in ('away','free'):
+                            changed=q('insert or ignore into away values(?,?)' if op=='away' else 'delete from away where name=? and d=?',(user,str(d))).rowcount
+                            if changed and not admin and str(d)>=localminute()[:10]:
+                                notify_planner('Verhinderd' if op=='away' else 'Verhindering ingetrokken',user,str(d))
                         elif admin:
                             a,b=f['a'],f['b']
                             key=int(f['id']) if op=='edit' else -1
@@ -691,6 +746,12 @@ def app(e,start):
     if not user and external and not PASSWORD_ONLY:creds+=otp
     if not user:return reply(out+'<section><h2>Inloggen</h2>'+form('login',creds,'Inloggen')+'</section>')
     out+=f'<section>{h(user)} · '+('Planner' if admin else 'Mijn diensten')+form('exit','','Uitloggen')+'</section>'
+    if admin and not external:
+        if MAIL:
+            status=(q('select info from mailstatus where id=1').fetchone() or ('Geen verzending geregistreerd',))[0]
+            count=q('select count(*) from notices').fetchone()[0]
+            out+='<section><b>E-mailmeldingen planner</b><p>'+h(status)+f' · {count} in wachtrij</p>'+form('mail_test','','Testmail versturen')+'</section>'
+        else:out+='<section>E-mailmeldingen uit · stel mail_afzender, mail_planner en mail_wachtwoord in bij de appconfiguratie.</section>'
     out+=offer_panel(user,admin,form)
     if admin and user=='planner' and not external:
         if enabled():
@@ -748,6 +809,7 @@ if __name__=='__main__':
     except Exception:logging.warning('Controleer januari_omzet')
     logging.warning("Omzet geladen voor %d verkoopdagen",len(HIST))
     if HIST:threading.Thread(target=refresh,daemon=True).start()
+    if MAIL:threading.Thread(target=mailworker,daemon=True).start()
     threading.Thread(target=gateway,daemon=True).start()
     with make_server('0.0.0.0',8099,app,handler_class=Quiet) as server:
         server.serve_forever()
