@@ -887,6 +887,7 @@ input,select{font-size:16px}
 with db:
     db.executescript("""
     CREATE TABLE IF NOT EXISTS worked(sid INTEGER PRIMARY KEY,a TEXT,b TEXT,pause INTEGER,status TEXT,rev INTEGER);
+    CREATE TABLE IF NOT EXISTS pay_closed(period TEXT PRIMARY KEY,first TEXT,last TEXT,stamp TEXT);
     CREATE TABLE IF NOT EXISTS sealed(ym TEXT PRIMARY KEY,stamp TEXT);
     CREATE TABLE IF NOT EXISTS hours_log(sid INTEGER,actor TEXT,stamp TEXT,action TEXT,a TEXT,b TEXT,pause INTEGER);
     """)
@@ -896,6 +897,14 @@ with db:
         if event!='delete':rules+=['exists(select 1 from sealed where ym=substr(new.d,1,7))']
         q(f"""create trigger if not exists hours_{event} before {event} on shifts
         when {' or '.join(rules)} begin select raise(abort,'Uren vastgelegd'); end""")
+
+        refs={'insert':['new'],'update':['new','old'],'delete':['old']}[event]
+        condition=' or '.join(f'exists(select 1 from pay_closed where {ref}.d between first and last)' for ref in refs)
+        q(f"""create trigger if not exists payment_{event} before {event} on shifts
+        when {condition} begin select raise(abort,'Betaalperiode afgesloten'); end""")
+
+def pay_locked(d):
+    return bool(q('select 1 from pay_closed where ? between first and last',(d,)).fetchone())
 
 def elapsed(a,b):
     def minute(t):return int(t[:2])*60+int(t[3:])
@@ -932,6 +941,62 @@ def payroll(rows,ym):
             details.write_row(i,0,[n,d,a,b,x,y,p,elapsed(x,y)-p,state])
     return buf.getvalue()
 
+def pay_month(d):
+    return str(d if d.day<=15 else d.replace(day=1)+timedelta(days=32))[:7]
+
+def pay_report(e,start,reply,params,csrf):
+    ym=params['betaling'][0]
+    if not re.fullmatch(r'20[0-9]{2}-(0[1-9]|1[0-2])',ym):return reply('Ongeldige periode','400 Bad Request')
+    end=date.fromisoformat(ym+'-15')
+    begin=(end.replace(day=1)-timedelta(days=1)).replace(day=16)
+    period=f'{begin:%d-%m-%Y} t/m {end:%d-%m-%Y}'
+    today=localminute()[:10]
+    def collect():
+        return [r for month in (str(begin)[:7],ym) for r in hour_rows(month,'',1) if str(begin)<=r[2]<=str(end)]
+    def locked():return q('select 1 from pay_closed where period=?',(ym,)).fetchone()
+    def complete(rows):return today>str(end) and rows and all(r[8]=='Akkoord' for r in rows)
+    def version(rows):return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+    if e['REQUEST_METHOD']=='POST':
+        try:
+            size=int(e.get('CONTENT_LENGTH') or 0)
+            if not 0<size<2048 or e.get('HTTP_SEC_FETCH_SITE')=='cross-site':raise ValueError
+            f=parse_qs(e['wsgi.input'].read(size).decode())
+            if f['csrf']!=[csrf] or f['close']!=[ym]:raise ValueError
+            with db:
+                q('begin immediate')
+                rows=collect()
+                if locked() or not complete(rows) or f['version']!=[version(rows)]:raise ValueError
+                q('insert into pay_closed values(?,?,?,?)',(ym,str(begin),str(end),localminute()))
+            return reply('','303 See Other',[('Location','?betaling='+ym)])
+        except (ValueError,KeyError,sqlite3.IntegrityError):
+            return reply(f'<a href="?betaling={ym}">Niet afgesloten. Controleer de periode opnieuw.</a>','409 Conflict')
+    closed=locked()
+    rows=collect()
+    if 'excel' in params:
+        if not closed:return reply('Sluit eerst de betaalperiode af.','403 Forbidden')
+        data=payroll(rows,period.replace('t/m','tm'))
+        start('200 OK',[('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'),('Cache-Control','no-store'),('Content-Disposition',f'attachment; filename="Betaling-{begin}-tm-{end}.xlsx"')])
+        return [data]
+    out=f"""<section><h2>Betaling · {end:%m-%Y}</h2><b>{period}</b>
+    <nav><a href="?betaling={begin:%Y-%m}">← Vorige</a><a href="?betaling={pay_month(date.fromisoformat(today))}">Lopende periode</a><a href="?betaling={end+timedelta(days=31):%Y-%m}">Volgende →</a><a href="?uren={ym}">Kalendermaand</a></nav>"""
+    if not rows:return reply(out+'<p>Geen diensten in deze periode.</p></section>')
+    missing=[r for r in rows if r[8]!='Akkoord']
+    totals=hour_totals(rows)
+    out+=f'<p><b>{duration(sum(t[2] for t in totals.values()))} uur akkoord</b> · {len(missing)} van {len(rows)} diensten nog te controleren. Uren:minuten, na aftrek van onbetaalde pauzes.</p>'
+    for n,(plan,submitted,paid) in sorted(totals.items()):
+        count=sum(r[1]==n for r in missing)
+        out+=f'<main><b>{h(n)} · {duration(paid)} akkoord</b> · gepland {duration(plan)} · bevestigd {duration(submitted)} · {count} open</main>'
+    if closed:
+        out+=f'<p>Betaalperiode afgesloten</p><a href="?betaling={ym}&excel=1">Excel voor salarisadministratie ↓</a>'
+    elif complete(rows):
+        out+=f"""<form method=post><input type=hidden name=csrf value="{csrf}"><input type=hidden name=version value="{version(rows)}"><label><input required type=checkbox name=close value="{ym}">Ik heb beide delen van de periode gecontroleerd. Diensten en uren van {period} worden definitief vergrendeld.</label><button>Betaalperiode afsluiten</button></form>"""
+    else:
+        out+=f'<p>Afsluiten en exporteren kan vanaf {end+timedelta(days=1):%d-%m-%Y} zodra alle diensten akkoord zijn.</p>'
+    for r in missing:
+        key,n,d,a,b=r[:5]
+        out+=f'<main><a href="?uren={d[:7]}#dienst{key}">{d[8:]}-{d[5:7]} · {h(n)} · {a}–{b}</a> {r[8]}</main>'
+    return reply(out+'</section>')
+
 def hours_page(e,start,reply,user,admin,csrf,params):
     ym=params['uren'][0]
     if not re.fullmatch(r'20[0-9]{2}-(0[1-9]|1[0-2])',ym):return reply('Ongeldige maand','400 Bad Request')
@@ -955,7 +1020,7 @@ def hours_page(e,start,reply,user,admin,csrf,params):
                 else:
                     key=int(f['id'])
                     _,n,d,a,b,x,y,p,state,rev=next(r for r in rows if r[0]==key)
-                    if rev!=int(f['rev']) or d+' '+b>now:raise ValueError
+                    if pay_locked(d) or rev!=int(f['rev']) or d+' '+b>now:raise ValueError
                     if action=='bevestig' and not admin and state!='Akkoord':
                         if f['plan']!=d+a+b:raise ValueError
                         x,y,p=f['a'],f['b'],int(f['pause'])
@@ -983,6 +1048,7 @@ def hours_page(e,start,reply,user,admin,csrf,params):
         return f'<form method=post><input type=hidden name=csrf value="{csrf}"><input type=hidden name=action value="{action}">{body}<button>{text}</button></form>'
     title='Uren controleren' if admin else 'Mijn uren'
     out=f"""<section><h2>{title} · {first:%m-%Y}</h2><nav><a href="?uren={first-timedelta(days=1):%Y-%m}">← Vorige</a><a href="?uren={now[:7]}">Deze maand</a><a href="?uren={first+timedelta(days=32):%Y-%m}">Volgende →</a><a href="?week={now[:10]}">Rooster</a></nav>"""
+    if admin:out+=f'<nav><a href="?betaling={ym}">Betaling {first:%m-%Y} · 16 t/m 15</a><a href="?betaling={first+timedelta(days=32):%Y-%m}">Betaling {first+timedelta(days=32):%m-%Y} · 16 t/m 15</a></nav>'
     if 'ok' in params:out+='<p>Opgeslagen</p>'
     if not rows:return reply(out+'<p>Geen diensten in deze maand.</p></section>')
     out+='<p>Uren en minuten · bevestigd en akkoord zijn exclusief onbetaalde pauzes. Akkoord telt mee voor uitbetaling.</p>'
@@ -990,7 +1056,7 @@ def hours_page(e,start,reply,user,admin,csrf,params):
         out+=f'<main><b>{h(n)}</b> · gepland {duration(plan)} · bevestigd {duration(submitted)} · akkoord {duration(paid)}</main>'
     if locked:
         out+='<p>Maand afgesloten</p>'
-        if admin:out+=f'<nav><a href="?uren={ym}&excel=1">Excel voor salarisadministratie ↓</a></nav>'
+        if admin:out+=f'<nav><a href="?uren={ym}&excel=1">Excel kalendermaand ↓</a></nav>'
     elif admin:
         if ready(rows):
             out+=form('sluit','Maand afsluiten','<label><input required type=checkbox name=zeker value=ja>Alle uren gecontroleerd. De diensten en uren worden definitief vergrendeld.</label>')
@@ -1001,7 +1067,8 @@ def hours_page(e,start,reply,user,admin,csrf,params):
         fields=f'<input type=hidden name=id value={key}><input type=hidden name=rev value={rev}>'
         out+=f'<section id="dienst{key}"><b>{d[8:]}-{d[5:7]} · {h(n)}</b> · {state}<br>Gepland {a}–{b}'
         if x:out+=f'<p>Opgegeven {x}–{y} · pauze {p} min · netto <b>{duration(elapsed(x,y)-p)}</b></p>'
-        if not locked and d+' '+b<=now:
+        if pay_locked(d):out+='<p>Betaalperiode afgesloten</p>'
+        elif not locked and d+' '+b<=now:
             if not admin and state!='Akkoord':
                 out+=form('bevestig','Uren bevestigen' if not x else 'Opnieuw indienen',fields+f"""<input type=hidden name=plan value="{d+a+b}"><label>Begin<input required type=time name=a value="{x or a}"></label><label>Einde<input required type=time name=b value="{y or b}"></label><label>Pauze (min)<input required type=number min=0 max=1439 name=pause value="{p or 0}"></label>""")
             if admin and state=='Ingediend':out+=form('akkoord','Goedkeuren',fields)
@@ -1073,6 +1140,9 @@ def serve(e,start):
     if user:e["planner"]=bool(admin)
     csrf=hashlib.sha256((globals()['csrf']+sid).encode()).hexdigest() if external and user else globals()['csrf']
     params=parse_qs(e['QUERY_STRING'])
+    if 'betaling' in params:
+        if not admin or user!='planner':return reply('Alleen planner','403 Forbidden')
+        return pay_report(e,start,reply,params,csrf)
     if 'uren' in params and user:return hours_page(e,start,reply,user,admin,csrf,params)
     if 'beschikbaar' in params and user and not admin:
         ym=params['beschikbaar'][0]
@@ -1228,6 +1298,7 @@ def serve(e,start):
     if not admin:
         ym=str(m+timedelta(days=3))[:7]
         out+=f'<section><nav><a href="#week">Mijn week</a><a href="?mijn={ym}">Mijn maand</a><a href="?team={ym}">Teamrooster</a><a href="?beschikbaar={ym}">Beschikbaarheid</a></nav></section>'
+    if admin:out+=f'<nav><a href="?betaling={pay_month(date.fromisoformat(localminute()[:10]))}">Betaling · 16 t/m 15</a></nav>'
     out+=trades_panel(user,admin,form)+offer_panel(user,admin,form)
     if admin and user=='planner' and not external:
         if enabled():
