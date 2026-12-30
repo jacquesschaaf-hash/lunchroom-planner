@@ -29,6 +29,46 @@ def add(n,p,admin=0):
     if not 1<=len(n)<=40 or len(p)<12: raise ValueError
     s=os.urandom(16)
     q('insert into people values(?,?,?,?)',(n,s,digest(p,s),admin))
+q('create table if not exists activation(name text primary key,code text,expires integer)')
+def provision(suffix):
+    if not suffix:return
+    with db:
+        q('begin immediate')
+        names={n for n, in q('select name from roster_names union select name from shifts')}
+        existing={n.casefold() for n, in q('select name from people')}
+        created=0
+        for n in sorted(names):
+            if n.casefold() in existing or not n or len(n+suffix)<12:continue
+            add(n,n+suffix)
+            q('insert into activation values(?,?,?)',(n,secrets.token_hex(5),int(time.time())+14*86400))
+            existing.add(n.casefold())
+            created+=1
+    logging.warning('Roosteraccounts: %d namen, %d nieuw, %d wachtend',len(names),created,q('select count(*) from activation').fetchone()[0])
+
+def activate(n,f,now,row):
+    ticket=q('select code,expires from activation where name=?',(n,)).fetchone()
+    if not ticket:return row if q('select 1 from people where name=? and pw=?',(n,row[1])).fetchone() else None
+    if row[2] or ticket[1]<now or not secrets.compare_digest(ticket[0].encode(),f.get('code','').strip().lower().encode()):return None
+    new=f.get('new','')
+    if len(new)<12 or new.casefold()==f['p'].casefold() or new!=f.get('again'):return None
+    salt=os.urandom(16)
+    pw=digest(new,salt)
+    with db:
+        if q('delete from activation where name=? and code=? and expires>=?',(n,ticket[0],now)).rowcount!=1:return None
+        q('update people set salt=?,pw=? where name=? and admin=0',(salt,pw,n))
+    return salt,pw,0
+
+def tickets(form):
+    out='<section><details><summary>Medewerkers · activatiecodes</summary><p>Geef de code persoonlijk door. Een code is 14 dagen geldig en vervalt bij het instellen van een eigen wachtwoord.</p>'
+    for n,code,until in q('select p.name,a.code,a.expires from people p left join activation a on p.name=a.name where p.admin=0 order by p.name'):
+        out+='<main><b>'+h(n)+'</b> · '
+        if code:
+            out+=('<code>'+h(code)+'</code>' if until>=time.time() else 'Verlopen')
+            out+=form('renew_code','<input type=hidden name=n value="'+h(n)+'">','Code vervangen')
+        else:out+='Actief'
+        out+='</main>'
+    return out+'</details></section>'
+
 style="""<!doctype html><html lang=nl><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1"><title>De Verkeerstoren · Rooster</title>
 <style>body{background:#f3f5f6;color:#153247;font:16px system-ui;margin:auto;max-width:1080px;padding:4vw}header{background:#52684d;color:white;padding:22px;border-radius:16px;border-bottom:5px solid #f4586e}small{letter-spacing:2px}section,article{background:white;border-radius:12px;padding:16px;margin:12px 0}form,nav{display:flex;flex-wrap:wrap;gap:8px;align-items:end}input,select,button,a{font:inherit;padding:9px;border-radius:7px;border:1px solid #bccbd1;max-width:100%}button,a{background:#52684d;color:white;text-decoration:none;cursor:pointer;border:none}label{display:grid;font-size:14px;gap:4px}p{border-left:4px solid #e6aa48;padding:9px;background:#fff7e7}article{display:grid;grid-template-columns:115px 1fr;gap:10px}div form{display:inline}div button{font-size:13px;background:#82413c;padding:5px}main{padding:7px;border-bottom:1px solid #dae2e6}summary{cursor:pointer} @media(max-width:600px){article{display:block}}@media print{section,form,nav,button,details{display:none}article{break-inside:avoid}}</style>
 <header class="identity"><!--badge--><div><small>YPENBURG &nbsp; / &nbsp; TEAMROOSTER</small><h2>De Verkeerstoren</h2></div></header>"""
@@ -1518,6 +1558,7 @@ def serve(e,start):
                 if len(failures)>=8:return reply('Wacht een minuut en probeer opnieuw.','429 Too Many Requests')
                 row=q('select salt,pw,admin from people where name=?',(n,)).fetchone()
                 valid=secrets.compare_digest(row[1] if row else bytes(32),digest(f['p'],row[0] if row else bytes(16)))
+                if valid and row and not row[2]:row=activate(n,f,now,row)
                 if row and valid and (not external or not row[2] or PASSWORD_ONLY or check_code(f.get('otp',''),now)):
                     token=secrets.token_urlsafe(32)
                     age=None
@@ -1530,7 +1571,7 @@ def serve(e,start):
                     if not age:sessions[token]=(n,row[2],now+(3600 if external and row[2] else 28800))
                     return redirect(token,age)
                 failures.append(now)
-                msg='Controleer naam en wachtwoord.' if PASSWORD_ONLY or not external else 'Controleer je inloggegevens en eventuele verificatiecode.'
+                msg='Controleer naam en wachtwoord. Nieuw account? Vul ook de activatiecode en tweemaal hetzelfde nieuwe wachtwoord in.' if PASSWORD_ONLY or not external else 'Controleer je inloggegevens en eventuele verificatiecode.'
             elif user:
                 with db:
                     if not external and admin and user=='planner' and op in ('enroll','confirm','disable'):
@@ -1560,6 +1601,8 @@ def serve(e,start):
                         sessions.pop(sid,None)
                         if external:q('delete from devices where key=?',(key_for(sid),))
                         return redirect('',0)
+                    elif op=='renew_code' and admin and user=='planner':
+                        q('update activation set code=?,expires=? where name=?',(secrets.token_hex(5),int(now)+14*86400,n))
                     elif op=='add' and admin:add(n,f['p'])
                     elif op=='delete' and admin:q('delete from shifts where id=?',(int(f['id']),))
                     elif op in ('availability','regular') and not admin and 'beschikbaar' in params:
@@ -1595,9 +1638,12 @@ def serve(e,start):
     if not user and external:
         creds=creds.replace('name=n','name=n autocomplete=username').replace('name=p','name=p autocomplete=current-password')
         creds+='<label class="keep"><input type=checkbox name=remember>Ingelogd blijven op dit apparaat</label><span>Alleen op je eigen toestel · 90 dagen voor medewerkers, 7 dagen voor de planner.</span>'
+    if not user:
+        creds+='<details><summary>Eerste keer aanmelden</summary><p>Vul hierboven je voornaam en startwachtwoord in. Kies hieronder een ander wachtwoord van minimaal 12 tekens.</p><label>Persoonlijke activatiecode<input name=code autocomplete=one-time-code autocapitalize=none></label><label>Nieuw wachtwoord<input type=password name=new autocomplete=new-password></label><label>Herhaal wachtwoord<input type=password name=again autocomplete=new-password></label></details>'
     if not user:return reply(out+'<section class="signin"><!--badge--><h2>Inloggen</h2>'+form('login',creds,'Inloggen')+'</section>')
     out+=f'<section>{h(user)} · '+('Planner' if admin else 'Mijn diensten')+form('exit','','Uitloggen')+'</section>'
     out+=f'<nav><a href="?uren={localminute()[:7]}">Urenregistratie</a></nav>'
+    if admin and user=='planner':out+=tickets(form)
     if admin and not external:
         if MAIL:
             status=(q('select info from mailstatus where id=1').fetchone() or ('Geen verzending geregistreerd',))[0]
@@ -1670,6 +1716,7 @@ if __name__=='__main__':
             q('delete from people where admin=1')
             add('planner',p,1)
     del p
+    provision(json.loads((root/'options.json').read_text()).get('startcode_suffix'))
     try: setup_counts()
     except Exception:logging.warning('Controleer januari_omzet')
     try:add_support()
