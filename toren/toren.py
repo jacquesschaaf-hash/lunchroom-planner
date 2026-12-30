@@ -236,6 +236,13 @@ def month(e,start,params,csrf,personal=None):
             if not 0<size<8192 or e.get('HTTP_SEC_FETCH_SITE')=='cross-site':raise ValueError
             f=json.loads(e['wsgi.input'].read(size))
             if f['token']!=csrf:raise ValueError
+            if f.get('op')=='remove_shift':
+                key,n,d,a,b=f['old']
+                if type(key)!=int or not isinstance(d,str) or not str(first)<=d<=str(last):raise ValueError
+                with db:
+                    deleted=q('delete from shifts where id=? and name=? and d=? and a=? and b=?',(key,n,d,a,b))
+                    if deleted.rowcount!=1:return respond('Dienst al verwijderd of gewijzigd. Vernieuw het maandblad.','409 Conflict')
+                return respond(json.dumps(rows()),typ='application/json')
             if f.get('op')=='budget':
                 rate=f['rate']
                 if type(rate)!=int or not 0<=rate<=100:raise ValueError
@@ -315,7 +322,10 @@ SHEET=r"""<!doctype html><html lang=nl><meta charset=utf-8><meta name=viewport c
 <button class=active id=commit>Opslaan</button><span id=feedback role=status></span></form>
 <p>Alleen dagen met diensten tellen mee. Weekcijfers omvatten het deel van de week binnen deze maand. Een ontbrekend bedrag maakt het totaal onvolledig. Kies een dag om de omzet te wijzigen. Maak het veld leeg om de eigen invoer te wissen.</p>
 </details></section><div id=school style="background:#fff1cf;padding:8px;border-radius:6px"></div><p id=hint></p><div id=grid></div><p>Agenda-export bevat namen en diensten van de hele maand. Importeer één keer in een privéagenda met Nederlandse tijd. Wijzigingen synchroniseren niet automatisch.</p>
-<dialog id=edit><form id=form><h2 id=title></h2><label>Medewerker<select id=person required></select></label><label>Datum<input type=date required id=date></label><label>Begin<input type=time step=900 required id=start></label><label>Einde<input type=time step=900 required id=end></label><div id=error role=alert></div><button type=button id=cancel>Annuleren</button><button class=active id=save>Opslaan</button></form></dialog>
+<dialog id=edit><form id=form><h2 id=title></h2><label>Medewerker<select id=person required></select></label><label>Datum<input type=date required id=date></label><label>Begin<input type=time step=900 required id=start></label><label>Einde<input type=time step=900 required id=end></label><div id=error role=alert></div><button type=button id=cancel>Annuleren</button><button class=active id=save>Opslaan</button></form>
+<button type=button id=removeShift style="color:#932939;margin-top:12px">Dienst verwijderen</button>
+<section id=verifyRemoval hidden><p id=original></p><p>Ook eventuele ruilverzoeken en inschrijvingen voor deze dienst vervallen. Andere diensten blijven staan.</p>
+<button type=button id=keepShift>Annuleren</button> <button type=button id=confirmShift style="background:#962e40;color:white">Ja, dienst verwijderen</button></section></dialog>
 <script>
 let [ym,last,names,rows,away,token,holidays,budget]=__DATA__
 const $=id=>document.getElementById(id),esc=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'),pad=n=>String(n).padStart(2,'0'),iso=n=>ym+'-'+pad(n),dates=Array.from({length:last},(_,i)=>iso(i+1)),label=d=>new Date(d+'T12:00').toLocaleDateString('nl-NL',{weekday:'short',day:'numeric',month:'short'}),q=t=>Number(t.slice(0,2))*4+Number(t.slice(3))/15,clock=v=>pad(Math.floor(v/4))+':'+pad(v%4*15),hours=r=>(r.reduce((s,x)=>s+q(x[4])-q(x[3]),0)/4).toLocaleString('nl-NL')+' u'
@@ -334,13 +344,47 @@ $('next').onclick=()=>select(dates[dates.indexOf(day)+1])
 $('add').onclick=()=>edit(null,names[0],day||iso(1))
 function edit(r,n,d,delta=0){
  old=r||null
+ removalMode(false)
  $('title').textContent=r?'Dienst wijzigen':'Nieuwe dienst'
  $('person').value=r?r[1]:n;$('date').value=r?r[2]:d
  $('start').value=r?clock(q(r[3])+delta):'10:00'
  $('end').value=r?clock(q(r[4])+delta):'17:00'
  $('error').textContent='';$('edit').showModal()
 }
-$('cancel').onclick=()=>$('edit').close()
+function removalMode(on){
+ $('form').hidden=on
+ $('form').style.display=on?'none':''
+ $('removeShift').hidden=on||!old
+ $('verifyRemoval').hidden=!on
+}
+$('removeShift').onclick=()=>{
+ if(!old||$('save').disabled)return
+ let [,name,d,a,b]=old
+ $('original').textContent='Dienst van '+name+' op '+d.split('-').reverse().join('-')+' van '+a+' tot '+b+' verwijderen?'
+ removalMode(true)
+ $('keepShift').focus()
+}
+$('keepShift').onclick=()=>removalMode(false)
+$('edit').oncancel=e=>{if($('confirmShift').disabled||$('save').disabled)e.preventDefault()}
+$('confirmShift').onclick=async()=>{
+ if(!old||$('verifyRemoval').hidden||$('confirmShift').disabled)return
+ $('keepShift').disabled=$('confirmShift').disabled=true
+ try{
+  let res=await fetch('?blad='+ym,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'remove_shift',old,token})})
+  if(!res.ok){
+   removalMode(false)
+   $('error').textContent=res.status===409?await res.text():'Verwijderen mislukt. Vernieuw het maandblad en controleer je aanmelding.'
+   return
+  }
+  rows=await res.json()
+  $('edit').close()
+  render()
+ }catch{
+  removalMode(false)
+  $('error').textContent='Vernieuw het maandblad om te controleren of de dienst is verwijderd.'
+ }finally{$('keepShift').disabled=$('confirmShift').disabled=false}
+}
+$('cancel').onclick=()=>{if(!$('save').disabled)$('edit').close()}
 $('form').onsubmit=async e=>{
  e.preventDefault()
  let row=[old?.[0]||0,$('person').value,$('date').value,$('start').value,$('end').value]
@@ -422,7 +466,7 @@ function render(){
  finance(list)
  $('sum').textContent=list.length+' diensten · '+hours(list)
  if(!day){
- $('hint').textContent='Klik op een datum voor de dagplanning. Klik op een dienst om die te wijzigen of op + om iemand in te plannen. Roze betekent verhinderd.'
+ $('hint').textContent='Klik op een datum voor de dagplanning. Klik op een dienst om die te wijzigen of te verwijderen, of op + om iemand in te plannen. Roze betekent verhinderd.'
  let cols=names.slice().sort((a,b)=>Number(rows.some(r=>r[1]===b))-Number(rows.some(r=>r[1]===a)))
  g.innerHTML='<table><thead><tr><th>Dag · uren</th><th>Personeel %</th>'+cols.map(n=>'<th>'+esc(n)+'<br><small>'+hours(rows.filter(r=>r[1]===n))+'</small></th>').join('')+'</tr></thead><tbody>'+dates.map(d=>{
  let shifts=rows.filter(r=>r[2]===d)
@@ -436,7 +480,7 @@ function render(){
  g.querySelectorAll('[data-id]').forEach(b=>b.onclick=()=>edit(rows.find(r=>r[0]===+b.dataset.id)))
  return
  }
- $('hint').textContent='Sleep een balk naar links of rechts in stappen van 15 minuten. Klik voor begin, einde of een andere medewerker. Controleer en sla daarna op.'
+ $('hint').textContent='Sleep een balk naar links of rechts in stappen van 15 minuten. Klik op een balk om de dienst te wijzigen of te verwijderen.'
  let lo=Math.min(36,...list.map(r=>4*Math.floor(q(r[3])/4))),hi=Math.max(72,...list.map(r=>4*Math.ceil(q(r[4])/4))),width=hi-lo,pct=v=>100*v/width+'%'
  let axis='',counts=''
  for(let i=lo;i<hi;i+=4)axis+='<span style="left:'+pct(i-lo)+'">'+clock(i)+'</span>'
