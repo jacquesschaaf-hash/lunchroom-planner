@@ -14,6 +14,8 @@ db=sqlite3.connect(root/'rooster.db')
 q=db.execute
 q('create table if not exists people(name text primary key, salt blob, pw blob, admin int)')
 q('create table if not exists shifts(id integer primary key autoincrement,name text,d text,a text,b text,role text)')
+q('create table if not exists support_names(pos integer primary key,name text unique)')
+q('create temp view scheduled as select * from shifts where name not in (select name from support_names where pos=0 and name is not null)')
 q('create table if not exists away(name text,d text,primary key(name,d))')
 q('create table if not exists jan27_notes(k text primary key,v text)')
 q('create table if not exists shift_reason(sid integer primary key, reason text not null)')
@@ -34,7 +36,7 @@ def provision(suffix):
     if not suffix:return
     with db:
         q('begin immediate')
-        names={n for n, in q('select name from roster_names union select name from shifts')}
+        names={n for n, in q('select name from roster_names union select name from scheduled')}
         existing={n.casefold() for n, in q('select name from people')}
         created=0
         for n in sorted(names):
@@ -175,7 +177,7 @@ def clock(t):return '%02d:%02d'%(t//4,15*(t%4))
 def units(t):return int(t[:2])*4+int(t[3:])/15
 def live():
     data={day:[[],v[1]] for day,v in SEED.items()}
-    for n,d,a,b in q("select name,d,a,b from shifts where d like '2027-01-%' order by a"):
+    for n,d,a,b in q("select name,d,a,b from scheduled where d like '2027-01-%' order by a"):
         data.setdefault(str(int(d[-2:])),[[],[]])[0].append([n,units(a),units(b)])
     return json.dumps(data).replace('<',r'\u003c')
 with db:
@@ -239,7 +241,7 @@ def team_month(user,first,last,team):
     out+=f'<nav><a href="?week={focus}">Mijn week</a><a href="?mijn={ym}">Mijn maand</a><a href="?team={ym}">Teamrooster</a><a href="?beschikbaar={ym}">Beschikbaarheid</a><a href="?mijn={ym}&amp;ics=1">Eigen agenda ↓ .ics</a></nav>'
     days={str(first+timedelta(days=i)):[] for i in range(last.day)}
     minutes=count=0
-    for name,d,a,b in q('select name,d,a,b from shifts where d between ? and ? order by d,a,b,name',(str(first),str(last))):
+    for name,d,a,b in q('select name,d,a,b from scheduled where d between ? and ? order by d,a,b,name',(str(first),str(last))):
         own=name==user
         if own:
             count+=1
@@ -392,7 +394,7 @@ def group_windows(ym):
 def advice(ym):
     import calendar
     first=date.fromisoformat(ym+'-01')
-    active={n for n, in q('select name from roster_names union select name from shifts where d like ?',(ym+'-%',))}
+    active={n for n, in q('select name from roster_names union select name from scheduled where d like ?',(ym+'-%',))}
     rates=rate_data()
     surcharge=(q('select surcharge from budget_settings where ym=?',(ym,)).fetchone() or (30,))[0]
     history=[(date.fromisoformat(k),v) for k,v in FOUR.items() if k[5:7]==ym[5:7] and 0<first.year-int(k[:4])<=4]
@@ -433,31 +435,48 @@ def advice(ym):
 def historical_norms(ym):
     return {d:v['norm'] for d,v in advice(ym).items()}
 
-def add_support():
-    if not HELPERS or not FOUR or q("select 1 from imports where source='support-jan27'").fetchone():return
-    name=HELPERS[0]
-    now=localminute()
-    with db:
-        q('begin immediate')
-        norms=historical_norms('2027-01')
-        if not norms or q("select 1 from sealed where ym='2027-01'").fetchone():return
-        count=0
-        for d,levels in norms.items():
-            if d<now[:10] or pay_locked(d):continue
-            shifts=[(n,units(a),units(b)) for n,a,b in q('select name,a,b from shifts where d=?',(d,))]
-            first=None
-            for t in range(40,69):
-                present=[n for n,a,b in shifts if a<=t<b]
-                need=(t<68 and levels[t//4-10]==1 and len(present)==1 and present[0] not in HELPERS
-                      and d+' '+clock(t)>now and not unavailable(name,d,clock(t),clock(t+1)))
-                if need and first is None:first=t
-                if not need and first is not None:
-                    key=q("insert into shifts(name,d,a,b,role) values(?,?,?,?,'Lunchroom')",(name,d,clock(first),clock(t))).lastrowid
-                    count+=1
-                    first=None
-        q("insert into imports values('support-jan27')")
-        logging.warning('Bijstand januari toegevoegd: %d diensten',count)
+def private_member(name):
+    return bool(HELPERS and name==HELPERS[0])
 
+def personal_help(user,params,csrf):
+    now=localminute()
+    today=date.fromisoformat(now[:10])
+    ym=params.get('mijn',[str(today)[:7]])[0]
+    if not re.fullmatch(r'20[0-9]{2}-(?:0[1-9]|1[0-2])',ym):ym=str(today)[:7]
+    first=date.fromisoformat(ym+'-01')
+    following=(first+timedelta(days=32)).replace(day=1)
+    prev=str(first-timedelta(days=1))[:7]
+    nxt=str(following)[:7]
+    title='Januari Februari Maart April Mei Juni Juli Augustus September Oktober November December'.split()[first.month-1]
+    out=f"""<h2>Wanneer kan ik bijspringen?</h2>
+    <p>Alleen voor jou · Je bent niet ingeroosterd. De planner kan deze uren gewoon invullen.</p>
+    <h2>{title} {first.year}</h2><nav><a href="?mijn={prev}">← Vorige</a><a href="?">Deze maand</a><a href="?mijn={nxt}">Volgende →</a></nav>
+    <p>Van 10 tot 17 uur, als iemand alleen staat of de bezetting onder het advies ligt. Alleen tijden met minimaal één medewerker in het rooster.</p>"""
+    norms=historical_norms(ym)
+    rows={}
+    for d,a,b in q('select d,a,b from scheduled where d>=? and d<? order by d',(str(first),str(following))):
+        rows.setdefault(d,[]).append((units(a),units(b)))
+    count=0
+    for d,slots in rows.items():
+        if d<now[:10]:continue
+        periods=[]
+        for t in range(40,68):
+            n=sum(a<=t<b for a,b in slots)
+            if not n or d+' '+clock(t+1)<=now:continue
+            target=norms[d][t//4-10]
+            if n>1 and n>=target:continue
+            if unavailable(user,d,clock(t),clock(t+1)):continue
+            why='Eén medewerker alleen' if n==1 else f'{n} aanwezig · advies {target}'
+            if periods and periods[-1][1:]==[t,why]:periods[-1][1]=t+1
+            else:periods.append([t,t+1,why])
+        if periods:
+            count+=1
+            label='Ma Di Wo Do Vr Za Zo'.split()[date.fromisoformat(d).weekday()]
+            out+=f'<article><b>{label} {d[8:]}-{d[5:7]}</b><div>'
+            for a,b,why in periods:out+=f'<p><strong>{clock(a)}–{clock(b)}</strong> · {why}</p>'
+            out+='</div></article>'
+    if not count:out+='<section>Geen mogelijke hulpuren in het resterende rooster van deze maand.</section>'
+    return out+f'<form method="post" action="?"><input type="hidden" name="csrf" value="{csrf}"><button name="op" value="exit">Uitloggen</button></form>'
 
 def month(e,start,params,csrf,personal=None):
     import calendar
@@ -470,10 +489,11 @@ def month(e,start,params,csrf,personal=None):
         if not 2000<=first.year<=2100 or str(first)[:7]!=ym:raise ValueError
         last=first.replace(day=calendar.monthrange(first.year,first.month)[1])
     except ValueError:return respond('Ongeldige maand','400 Bad Request')
-    names=[n for n, in q('select name from roster_names union select name from people where admin=0 union select name from shifts where d between ? and ? order by name',(str(first),str(last)))]
-    def rows():return list(q('select id,name,d,a,b from shifts where d between ? and ? order by d,a,name',(str(first),str(last))))
+    names=[n for n, in q('select name from roster_names union select name from people where admin=0 union select name from scheduled where d between ? and ? order by name',(str(first),str(last)))]
+    names=[n for n in names if not private_member(n)]
+    def rows():return list(q('select id,name,d,a,b from scheduled where d between ? and ? order by d,a,name',(str(first),str(last))))
     def planner_rows():
-        return [r[:5] if not r[-1] else r for r in q('select s.id,s.name,s.d,s.a,s.b,coalesce(x.reason,?) from shifts s left join visible_reasons x on s.id=x.sid where s.d between ? and ? order by s.d,s.a,s.name',('',str(first),str(last)))]
+        return [r[:5] if not r[-1] else r for r in q('select s.id,s.name,s.d,s.a,s.b,coalesce(x.reason,?) from scheduled s left join visible_reasons x on s.id=x.sid where s.d between ? and ? order by s.d,s.a,s.name',('',str(first),str(last)))]
     def unchanged(old):
         return isinstance(old,list) and tuple(old) in planner_rows()
     if e['REQUEST_METHOD']=='POST':
@@ -524,7 +544,7 @@ def month(e,start,params,csrf,personal=None):
                 q('begin immediate')
                 if key and (type(key)!=int or not unchanged(f['old']) or f['old'][0]!=key):return respond('Dienst is gewijzigd. Vernieuw het maandblad.','409 Conflict')
                 if unavailable(n,d,a,b):return respond('Medewerker is verhinderd.','409 Conflict')
-                if q('select 1 from shifts where name=? and d=? and a<? and b>? and id<>?',(n,d,b,a,key or -1)).fetchone():return respond('Deze medewerker heeft al een dienst op dit tijdstip.','409 Conflict')
+                if q('select 1 from scheduled where name=? and d=? and a<? and b>? and id<>?',(n,d,b,a,key or -1)).fetchone():return respond('Deze medewerker heeft al een dienst op dit tijdstip.','409 Conflict')
                 if key:q('update shifts set name=?,d=?,a=?,b=? where id=?',(n,d,a,b,key))
                 else:key=q("insert into shifts(name,d,a,b,role) values(?,?,?,?,'Lunchroom')",(n,d,a,b)).lastrowid
                 if reason:q('insert or replace into shift_reason values(?,?)',(key,reason))
@@ -559,7 +579,7 @@ def month(e,start,params,csrf,personal=None):
             d=first+timedelta(days=i)
             peers=[sum(v) for k,v in HIST.items() if date.fromisoformat(k).weekday()==d.weekday()]
             if peers:estimate[str(d)]=round(statistics.mean(peers))
-    budget={'advice':advice(ym),'groups':group_windows(ym),'helpers':HELPERS,'daily':daily,'rates':list(rates.items()),'avg':(sum(wages)*2+len(wages))//(2*len(wages)) if wages else None,
+    budget={'advice':advice(ym),'groups':group_windows(ym),'helpers':HELPERS[1:],'daily':daily,'rates':list(rates.items()),'avg':(sum(wages)*2+len(wages))//(2*len(wages)) if wages else None,
             'rate':(q('select surcharge from budget_settings where ym=?',(ym,)).fetchone() or (30,))[0],
             'manual':dict(q('select d,cents from budget_sales where d between ? and ?',(str(first),str(last)))),
             'estimate':estimate}
@@ -926,7 +946,7 @@ def calendar_avail(first,last):
         for i in range((last-first).days+1):
             t=first+timedelta(days=i)
             if t.weekday()==w and (n,str(t)) not in seen:out.append((n,str(t),'Vaste dag'))
-    return out
+    return [r for r in out if not private_member(r[0])]
 def set_avail(user,f):
     today=localminute()[:10]
     q('BEGIN IMMEDIATE')
@@ -954,7 +974,7 @@ def set_avail(user,f):
         q('delete from availability where name=? and d=?',(user,d))
         if mode=='off':q('insert into away values(?,?)',(user,d))
         elif mode!='clear':q('insert into availability values(?,?,?,?)',(user,d,a,b))
-        if q('select 1 from shifts where name=? and d=? and (? or a<? or b>?)',(user,d,mode=='off',a,b)).fetchone():conflicts.append(d)
+        if q('select 1 from scheduled where name=? and d=? and (? or a<? or b>?)',(user,d,mode=='off',a,b)).fetchone():conflicts.append(d)
     detail='t/m '+end.strftime('%d-%m-%Y')
     if conflicts:detail+=' · Dienst blijft staan op '+', '.join(conflicts)
     notify_planner(status,user,str(start),detail)
@@ -982,7 +1002,7 @@ def avail_page(user,ym,form):
         color={'Niet opgegeven':'','Vaste dag':'yes','Beschikbaar':'yes','Niet beschikbaar':'off'}.get(v,'hours')
         pos=f' style="grid-column:{first.weekday()+1}"' if i==0 else ''
         out+=f'<div class="{color}"{pos}><b>{names[t.weekday()]} {t.day}</b><p>{v}</p>'
-        for a,b in q('select a,b from shifts where name=? and d=?',(user,d)):
+        for a,b in q('select a,b from scheduled where name=? and d=?',(user,d)):
             out+=f'<a href="?week={d}">Dienst {a}–{b}</a>'+(' ⚠ Blijft staan' if unavailable(user,d,a,b) else '')
         if d>=today and v not in ('Niet opgegeven','Vaste dag'):
             out+=form('availability',f'<input type=hidden name=start value="{d}"><input type=hidden name=mode value=clear>','Herstellen')
@@ -990,13 +1010,13 @@ def avail_page(user,ym,form):
     return out+'</div>'
 
 def eligible(name,d,a,b):
-    return not (unavailable(name,d,a,b) or
-                q('select 1 from shifts where d=? and name=? and a<? and b>?',(d,name,b,a)).fetchone())
+    return not (private_member(name) or unavailable(name,d,a,b) or
+                q('select 1 from scheduled where d=? and name=? and a<? and b>?',(d,name,b,a)).fetchone())
 def ranking(k,d,a,b):
     rows=q("""select a.id,a.name,count(s.id) as total from applicants a
     join people p on p.name=a.name and p.admin=0
     left join takeovers t on t.name=a.name
-    left join shifts s on s.id=t.shift_id and s.name=t.name and s.d||' '||s.b<=?
+    left join scheduled s on s.id=t.shift_id and s.name=t.name and s.d||' '||s.b<=?
     where a.offer=? group by a.id order by total desc,a.id""",(localminute(),k))
     return [(i,n,total,eligible(n,d,a,b)) for i,n,total in rows]
 import ssl,smtplib
@@ -1014,7 +1034,7 @@ def notify_planner(event,user,d,slot=''):
     if not MAIL:return
     day=date.fromisoformat(d)
     if not slot:
-        slot=', '.join(a+'–'+b for a,b in q('select a,b from shifts where name=? and d=? order by a',(user,d)))
+        slot=', '.join(a+'–'+b for a,b in q('select a,b from scheduled where name=? and d=? order by a',(user,d)))
         if slot and event=='Verhinderd':event='Verhinderd · dienst staat nog ingepland'
     body=f'{event} · {user} · {day:%d-%m-%Y} {slot}\nhttps://rooster.deverkeerstoren.nl/?week={day}'
     now=int(time.time())
@@ -1058,7 +1078,7 @@ def offer_action(op,f,user,admin):
         return d
     k=int(f['id'])
     if op=='offer':
-        s=q('select name,d,a,b from shifts where id=?',(k,)).fetchone()
+        s=q('select name,d,a,b from scheduled where id=?',(k,)).fetchone()
         if not s or s[0] in HELPERS or (not admin and s[0]!=user) or s[1]+' '+s[2]<=now:raise ValueError
         q('insert into offers(shift_id,owner,d,a,b) values(?,?,?,?,?)',(k,*s))
         if not admin:notify_planner('Dienst aangeboden',user,s[1],s[2]+'–'+s[3])
@@ -1095,7 +1115,7 @@ def trade_ok(x,y):
         _,_,d,a,b=target
         k,n=source[:2]
         if d+' '+a<=localminute() or unavailable(n,d,a,b):return False
-        if q('select 1 from shifts where name=? and d=? and a<? and b>? and id<>?',(n,d,b,a,k)).fetchone():return False
+        if q('select 1 from scheduled where name=? and d=? and a<? and b>? and id<>?',(n,d,b,a,k)).fetchone():return False
     return True
 def trade_action(user,admin,op,f):
     q('BEGIN IMMEDIATE')
@@ -1258,7 +1278,7 @@ def hour_rows(ym,user,admin):
     return [r for r in all_hour_rows(ym,user,admin) if r[1] not in HELPERS]
 def all_hour_rows(ym,user,admin):
     return list(q("""select s.id,s.name,s.d,s.a,s.b,w.a,w.b,w.pause,coalesce(w.status,'Open'),coalesce(w.rev,0)
-    from shifts s left join worked w on s.id=w.sid where s.d like ? and (? or s.name=?) order by s.d,s.a,s.name""",(ym+'-%',admin,user)))
+    from scheduled s left join worked w on s.id=w.sid where s.d like ? and (? or s.name=?) order by s.d,s.a,s.name""",(ym+'-%',admin,user)))
 def hour_totals(rows):
     totals={}
     for _,n,d,a,b,x,y,p,state,_ in rows:
@@ -1372,7 +1392,7 @@ def hours_page(e,start,reply,user,admin,csrf,params):
                         x,y,p=f['a'],f['b'],int(f['pause'])
                         if not all(re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]',t) for t in (x,y)):raise ValueError
                         if d+' '+y>now or not (0<=p<elapsed(x,y) or (x==y and p==0)):raise ValueError
-                        if x!=y and q("""select 1 from worked w join shifts s on s.id=w.sid where s.name=? and s.d=? and w.sid<>? and w.a<>w.b and w.a<? and w.b>? and w.status!='Teruggestuurd'""",(n,d,key,y,x)).fetchone():
+                        if x!=y and q("""select 1 from worked w join scheduled s on s.id=w.sid where s.name=? and s.d=? and w.sid<>? and w.a<>w.b and w.a<? and w.b>? and w.status!='Teruggestuurd'""",(n,d,key,y,x)).fetchone():
                             return reply('<p>Deze tijden overlappen een andere registratie.</p><a href="?uren='+ym+'">Terug</a>','409 Conflict')
                         state='Ingediend'
                     elif admin and action=='akkoord' and state=='Ingediend':state='Akkoord'
@@ -1486,6 +1506,11 @@ def serve(e,start):
     if user:e["planner"]=bool(admin)
     csrf=hashlib.sha256((globals()['csrf']+sid).encode()).hexdigest() if external and user else globals()['csrf']
     params=parse_qs(e['QUERY_STRING'])
+    if user and not admin and private_member(user):
+        e.pop('planner',None)
+        if e['REQUEST_METHOD'] in ('GET','HEAD'):return reply(personal_help(user,params,csrf))
+        params={}
+        e['QUERY_STRING']=''
     if 'tarieven' in params:return rate_page(e,reply,user,admin,csrf,params)
     if 'betaling' in params:
         if not admin or user!='planner':return reply('Alleen planner','403 Forbidden')
@@ -1530,10 +1555,11 @@ def serve(e,start):
                 return send('OK')
             except (ValueError,KeyError):return send('Ongeldig','400 Bad Request')
         absent={}
-        for name,d in q("select name,d from away where d like '2027-01-%'"):absent.setdefault(d,[]).append(name)
-        reasons=[[int(d[-2:]),int(units(a)),int(units(b)),n,v] for d,a,b,n,v in q("select s.d,s.a,s.b,s.name,x.reason from shifts s join visible_reasons x on x.sid=s.id where s.d like '2027-01-%' order by s.a")]
-        jan_rates=month_prices(date(2027,1,1),date(2027,1,31),{n for n, in q('select name from roster_names union select name from shifts union select name from jan_wages')})
-        payload=json.dumps({'combined':advice('2027-01'),'daily':jan_rates,'reasons':reasons,'windows':{str(int(d[-2:]))+'-'+n:[int(units(a)),int(units(b))] for n,d,a,b in q("select name,d,a,b from availability where a<>'' and d like '2027-01-%'")},'original':{k:v[0] for k,v in SEED.items()},'absent':absent,'override':dict(q("select d,cents from budget_sales where d like '2027-01-%'")),'loadPct':(q("select surcharge from budget_settings where ym='2027-01'").fetchone() or (30,))[0],'school':calendar_labels(date(2027,1,1),date(2027,1,31)),'wages':jan_rates['2027-01-01'],'history':HIST,'stats':comparison(),'events':EVENTS,'notes':dict(q('select k,v from jan27_notes'))}).replace('<',r'\u003c')
+        for name,d in q("select name,d from away where d like '2027-01-%'"):
+            if not private_member(name):absent.setdefault(d,[]).append(name)
+        reasons=[[int(d[-2:]),int(units(a)),int(units(b)),n,v] for d,a,b,n,v in q("select s.d,s.a,s.b,s.name,x.reason from scheduled s join visible_reasons x on x.sid=s.id where s.d like '2027-01-%' order by s.a")]
+        jan_rates=month_prices(date(2027,1,1),date(2027,1,31),{n for n, in q('select name from roster_names union select name from scheduled union select name from jan_wages') if not private_member(n)})
+        payload=json.dumps({'combined':advice('2027-01'),'daily':jan_rates,'reasons':reasons,'windows':{str(int(d[-2:]))+'-'+n:[int(units(a)),int(units(b))] for n,d,a,b in q("select name,d,a,b from availability where a<>'' and d like '2027-01-%'") if not private_member(n)},'original':{k:v[0] for k,v in SEED.items()},'absent':absent,'override':dict(q("select d,cents from budget_sales where d like '2027-01-%'")),'loadPct':(q("select surcharge from budget_settings where ym='2027-01'").fetchone() or (30,))[0],'school':calendar_labels(date(2027,1,1),date(2027,1,31)),'wages':jan_rates['2027-01-01'],'history':HIST,'stats':comparison(),'events':EVENTS,'notes':dict(q('select k,v from jan27_notes'))}).replace('<',r'\u003c')
         return send(JAN.replace('__CSRF__',csrf).replace('__STATE__',payload).replace('__LIVE__',live(),1),mime='text/html')
     msg=''
     def redirect(token=None,age=None):
@@ -1552,6 +1578,7 @@ def serve(e,start):
             f={k:v[0] for k,v in parse_qs(e['wsgi.input'].read(min(8192,max(0,int(e.get('CONTENT_LENGTH') or 0)))).decode()).items()}
             if f.get('csrf')!=csrf:return reply('Herlaad het rooster','403 Forbidden')
             op=f['op']
+            if private_member(user) and op!='exit':return reply('Alleen lezen','403 Forbidden')
             n=f.get('n','').strip()
             if op=='login':
                 failures[:]=[t for t in failures if now-t<60]
@@ -1604,7 +1631,7 @@ def serve(e,start):
                     elif op=='renew_code' and admin and user=='planner':
                         q('update activation set code=?,expires=? where name=?',(secrets.token_hex(5),int(now)+14*86400,n))
                     elif op=='add' and admin:add(n,f['p'])
-                    elif op=='delete' and admin:q('delete from shifts where id=?',(int(f['id']),))
+                    elif op=='delete' and admin:q('delete from shifts where id=? and id in (select id from scheduled)',(int(f['id']),))
                     elif op in ('availability','regular') and not admin and 'beschikbaar' in params:
                         set_avail(user,f)
                         dest=f.get('start',ym)[:7]
@@ -1617,11 +1644,11 @@ def serve(e,start):
                         if admin:
                             a,b=f['a'],f['b']
                             key=int(f['id']) if op=='edit' else -1
-                            if key!=-1 and not q('select 1 from shifts where id=?',(key,)).fetchone():raise ValueError
+                            if key!=-1 and not q('select 1 from scheduled where id=?',(key,)).fetchone():raise ValueError
                             for t in (a,b):
                                 if time.strftime('%H:%M',time.strptime(t,'%H:%M'))!=t:raise ValueError
-                            if a>=b or any(int(t[3:])%15 for t in (a,b)) or not q('select 1 from people where name=? union select 1 from roster_names where name=?',(n,n)).fetchone():raise ValueError
-                            if q('select 1 from shifts where name=? and d=? and a<? and b>? and id<>?',(n,str(d),b,a,key)).fetchone() or unavailable(n,str(d),a,b):
+                            if private_member(n) or a>=b or any(int(t[3:])%15 for t in (a,b)) or not q('select 1 from people where name=? union select 1 from roster_names where name=?',(n,n)).fetchone():raise ValueError
+                            if q('select 1 from scheduled where name=? and d=? and a<? and b>? and id<>?',(n,str(d),b,a,key)).fetchone() or unavailable(n,str(d),a,b):
                                 msg='Deze medewerker is verhinderd of heeft al een overlappende dienst.'
                             elif key!=-1:q("update shifts set name=?,d=?,a=?,b=?,role='Lunchroom' where id=?",(n,str(d),a,b,key))
                             else:q("insert into shifts(name,d,a,b,role) values(?,?,?,?,'Lunchroom')",(n,str(d),a,b))
@@ -1673,7 +1700,7 @@ def serve(e,start):
         elif not q("select 1 from imports where source='jan27'").fetchone():out+='<p>Januari niet geïmporteerd wegens bestaande diensten of een gelijknamig account. Controleer de planning.</p>' 
     out+=f'<h2 id="week">Week {m.isocalendar()[1]} · {m:%d-%m-%Y}</h2><nav><a href="?week={m-timedelta(days=7)}">← Vorige</a><a href="?week={date.fromisoformat(localminute()[:10])}">Vandaag</a><a href="?week={m+timedelta(days=7)}">Volgende →</a></nav>'
     if admin:
-        opts=''.join('<option>'+h(n)+'</option>' for n, in q('select name from people union select name from roster_names order by name'))
+        opts=''.join('<option>'+h(n)+'</option>' for n, in q('select name from people union select name from roster_names order by name') if not private_member(n))
         out+='<section><details><summary>Account aanmaken · dezelfde naam koppelt bestaande diensten</summary>'+form('add',creds,'Account maken')+'</details></section>'
         out+='<section>'+form('plan',f'<label>Medewerker<select name=n>{opts}</select></label><label>Datum<input required type=date name=d value="{m}"></label><label>Van<input required type=time step=900 name=a value=10:00></label><label>Tot<input required type=time step=900 name=b value=17:00></label><label>Functie<select name=role><option>Lunchroom</select></label>','Inplannen')+'</section>'
     if admin:out+='<details><summary>Adviesnorm per uur</summary>Omzet van hetzelfde uur en dezelfde weekdag in dezelfde maand. Vorig jaar telt voor de helft mee. Budget 35%, minimaal twee tijdens lunch en weekend, in de vakantie 11–16 uur en bij groepsontvangst. Pas groepen aan in de dagplanning.</details>'
@@ -1682,10 +1709,10 @@ def serve(e,start):
     for i,day in enumerate('Ma Di Wo Do Vr Za Zo'.split()):
         d=str(m+timedelta(days=i))
         out+=f'<article><b>{day} {d[8:]}-{d[5:7]}</b><div>'
-        away=[n for n, in q('select name from away where d=?',(d,)) if admin or n==user]
+        away=[n for n, in q('select name from away where d=?',(d,)) if not private_member(n) and (admin or n==user)]
         if admin and d.startswith('2027-01-') and str(int(d[-2:])) in EVENTS:out+='<p>'+h(EVENTS[str(int(d[-2:]))])+'</p>'
         if away:out+='<p>Verhinderd · '+h(', '.join(away))+'</p>'
-        rows=[r for r in q('select id,name,a,b,role from shifts where d=? order by a',(d,)) if admin or r[1]==user]
+        rows=[r for r in q('select id,name,a,b,role from scheduled where d=? order by a',(d,)) if admin or r[1]==user]
         if admin and rows and d in weeknorms:
             out+='<main><b>Advies</b> · '+' · '.join(f'{10+i}u <b>{v}</b>' for i,v in enumerate(weeknorms[d]))+'</main>'
         if not rows:out+='<main>Geen diensten</main>' if admin else '<main>Vrij</main>'
@@ -1719,8 +1746,6 @@ if __name__=='__main__':
     provision(json.loads((root/'options.json').read_text()).get('startcode_suffix'))
     try: setup_counts()
     except Exception:logging.warning('Controleer januari_omzet')
-    try:add_support()
-    except sqlite3.IntegrityError:logging.warning('Controleer bijstand januari')
     logging.warning("Omzet geladen voor %d verkoopdagen",len(HIST))
     if HIST:threading.Thread(target=refresh,daemon=True).start()
     if MAIL:threading.Thread(target=mailworker,daemon=True).start()
