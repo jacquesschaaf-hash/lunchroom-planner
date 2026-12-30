@@ -1,5 +1,5 @@
 name: Lunchroom Planner
-version: "0.30.0"
+version: "0.31.0"
 slug: torenrooster
 description: Lunchroom • planner en uurbezetting januari 2027
 arch: [aarch64]
@@ -12,6 +12,7 @@ ports:
 options:
   planner_wachtwoord: ""
 schema:
+  startcode_suffix: "password?"
   mail_afzender: "str?"
   mail_planner: "str?"
   mail_wachtwoord: "password?"
