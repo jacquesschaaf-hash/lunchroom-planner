@@ -18,6 +18,7 @@ q('create table if not exists away(name text,d text,primary key(name,d))')
 q('create table if not exists jan27_notes(k text primary key,v text)')
 q('create table if not exists shift_reason(sid integer primary key, reason text not null)')
 q('create trigger if not exists forget_reason after delete on shifts begin delete from shift_reason where sid=old.id; end')
+q("create temp view if not exists visible_reasons as select sid,reason from shift_reason where reason <> 'Bijstand bij één ingeroosterde medewerker'")
 db.commit()
 sessions={}
 csrf=secrets.token_urlsafe(32)
@@ -333,7 +334,7 @@ def rate_page(e,reply,user,admin,csrf,params):
     out+='</details></section>'
     for n in names:
         if n in HELPERS:
-            out+=f'<section>{h(n)} · Onbetaalde bijstand · € 0,00</section>'
+            out+=f'<section>{h(n)} · € 0,00</section>'
             continue
         b,k,v=profiles.get(n,('','',None))
         choices=''.join(f'<option value="{code}" {"selected" if code==k else ""}>{label}</option>' for code,label in [('age','Leeftijd'),('V','Leidinggevend V'),('fixed','Eigen tarief')])
@@ -382,7 +383,6 @@ def add_support():
                 if need and first is None:first=t
                 if not need and first is not None:
                     key=q("insert into shifts(name,d,a,b,role) values(?,?,?,?,'Lunchroom')",(name,d,clock(first),clock(t))).lastrowid
-                    q("insert into shift_reason values(?,'Bijstand bij één ingeroosterde medewerker')",(key,))
                     count+=1
                     first=None
         q("insert into imports values('support-jan27')")
@@ -403,7 +403,7 @@ def month(e,start,params,csrf,personal=None):
     names=[n for n, in q('select name from roster_names union select name from people where admin=0 union select name from shifts where d between ? and ? order by name',(str(first),str(last)))]
     def rows():return list(q('select id,name,d,a,b from shifts where d between ? and ? order by d,a,name',(str(first),str(last))))
     def planner_rows():
-        return [r[:5] if not r[-1] else r for r in q('select s.id,s.name,s.d,s.a,s.b,coalesce(x.reason,?) from shifts s left join shift_reason x on s.id=x.sid where s.d between ? and ? order by s.d,s.a,s.name',('',str(first),str(last)))]
+        return [r[:5] if not r[-1] else r for r in q('select s.id,s.name,s.d,s.a,s.b,coalesce(x.reason,?) from shifts s left join visible_reasons x on s.id=x.sid where s.d between ? and ? order by s.d,s.a,s.name',('',str(first),str(last)))]
     def unchanged(old):
         return isinstance(old,list) and tuple(old) in planner_rows()
     if e['REQUEST_METHOD']=='POST':
@@ -664,7 +664,7 @@ function render(){
  if(!day){
  $('hint').textContent=(Object.keys(budget.norms).length?'Norm per uur van 10 tot 17 uur op basis van dezelfde weekdag in dezelfde maand van 2023–2026 en 35% personeelsbudget. ':'Geen vierjaarsnorm beschikbaar. ')+'Klik op een datum voor de dagplanning. Klik op een dienst om die te wijzigen of te verwijderen, of op + om iemand in te plannen. Roze betekent verhinderd.'
  let cols=names.slice().sort((a,b)=>Number(rows.some(r=>r[1]===b))-Number(rows.some(r=>r[1]===a)))
- g.innerHTML='<table><thead><tr><th>Dag · uren</th><th>Personeel %</th>'+cols.map(n=>'<th>'+esc(n)+(budget.helpers.includes(n)?'<br>Bijstand':'')+'<br><small>'+hours(rows.filter(r=>r[1]===n))+'</small></th>').join('')+'</tr></thead><tbody>'+dates.map(d=>{
+ g.innerHTML='<table><thead><tr><th>Dag · uren</th><th>Personeel %</th>'+cols.map(n=>'<th>'+esc(n)+'<br><small>'+hours(rows.filter(r=>r[1]===n))+'</small></th>').join('')+'</tr></thead><tbody>'+dates.map(d=>{
  let shifts=rows.filter(r=>r[2]===d)
  return '<tr class="'+([0,6].includes(new Date(d+'T12:00').getDay())?'weekend':'')+'"><th><button data-day="'+d+'">'+label(d)+' · '+hours(shifts)+(shifts.length?normInfo(d,true):'')+(holidays[d]?'<br><small style="color:#894209">'+holidays[d]+'</small>':'')+'</button></th><td>'+(shifts.length?totals(shifts).badge:'—')+'</td>'+cols.map((n,i)=>{
  let status=away.find(x=>x[0]===n&&x[1]===d)?.[2],off=status==='Niet beschikbaar'
@@ -1429,7 +1429,7 @@ def serve(e,start):
             except (ValueError,KeyError):return send('Ongeldig','400 Bad Request')
         absent={}
         for name,d in q("select name,d from away where d like '2027-01-%'"):absent.setdefault(d,[]).append(name)
-        reasons=[[int(d[-2:]),int(units(a)),int(units(b)),n,v] for d,a,b,n,v in q("select s.d,s.a,s.b,s.name,x.reason from shifts s join shift_reason x on x.sid=s.id where s.d like '2027-01-%' order by s.a")]
+        reasons=[[int(d[-2:]),int(units(a)),int(units(b)),n,v] for d,a,b,n,v in q("select s.d,s.a,s.b,s.name,x.reason from shifts s join visible_reasons x on x.sid=s.id where s.d like '2027-01-%' order by s.a")]
         jan_rates=month_prices(date(2027,1,1),date(2027,1,31),{n for n, in q('select name from roster_names union select name from shifts union select name from jan_wages')})
         payload=json.dumps({'daily':jan_rates,'reasons':reasons,'windows':{str(int(d[-2:]))+'-'+n:[int(units(a)),int(units(b))] for n,d,a,b in q("select name,d,a,b from availability where a<>'' and d like '2027-01-%'")},'original':{k:v[0] for k,v in SEED.items()},'absent':absent,'override':dict(q("select d,cents from budget_sales where d like '2027-01-%'")),'loadPct':(q("select surcharge from budget_settings where ym='2027-01'").fetchone() or (30,))[0],'school':calendar_labels(date(2027,1,1),date(2027,1,31)),'wages':jan_rates['2027-01-01'],'history':HIST,'stats':comparison(),'events':EVENTS,'notes':dict(q('select k,v from jan27_notes'))}).replace('<',r'\u003c')
         return send(JAN.replace('__CSRF__',csrf).replace('__STATE__',payload).replace('__LIVE__',live(),1),mime='text/html')
@@ -1568,7 +1568,7 @@ def serve(e,start):
         opts=''.join('<option>'+h(n)+'</option>' for n, in q('select name from people union select name from roster_names order by name'))
         out+='<section><details><summary>Account aanmaken · dezelfde naam koppelt bestaande diensten</summary>'+form('add',creds,'Account maken')+'</details></section>'
         out+='<section>'+form('plan',f'<label>Medewerker<select name=n>{opts}</select></label><label>Datum<input required type=date name=d value="{m}"></label><label>Van<input required type=time step=900 name=a value=10:00></label><label>Tot<input required type=time step=900 name=b value=17:00></label><label>Functie<select name=role><option>Lunchroom</select></label>','Inplannen')+'</section>'
-    if admin:out+='<details><summary>Adviesnorm per uur</summary>2023–2026 · dezelfde maand · gemiddelde netto-omzet van dezelfde weekdag en hetzelfde uur × 35%, gedeeld door de gemiddelde kosten van een betaalde kracht inclusief opslag. Afgerond naar beneden, minimaal één bij geplande opening. Controleer lunchdrukte en reserveringen. Bijstand telt mee voor bezetting, niet voor loonkosten.</details>'
+    if admin:out+='<details><summary>Adviesnorm per uur</summary>2023–2026 · dezelfde maand · gemiddelde netto-omzet van dezelfde weekdag en hetzelfde uur × 35%, gedeeld door de gemiddelde kosten van een betaalde kracht inclusief opslag. Afgerond naar beneden, minimaal één bij geplande opening. Controleer lunchdrukte en reserveringen.</details>'
     total=0
     weeknorms={k:v for month in {str(m)[:7],str(m+timedelta(days=6))[:7]} for k,v in historical_norms(month).items()} if admin else {}
     for i,day in enumerate('Ma Di Wo Do Vr Za Zo'.split()):
@@ -1584,8 +1584,7 @@ def serve(e,start):
         for key,n,a,b,role in rows:
             total+=int(b[:2])*60+int(b[3:])-int(a[:2])*60-int(a[3:])
             out+=f'<main>{a} – {b} &nbsp; <b>{h(n)}</b> · {h(role)} '+('⚠ Verhinderd ' if unavailable(n,d,a,b) else '')
-            if n in HELPERS:out+=' · Bijstand'
-            elif d+' '+b<=localminute():
+            if n not in HELPERS and d+' '+b<=localminute():
                 out+=f'<a href="?uren={d[:7]}#dienst{key}">Uren</a>'
             if n not in HELPERS and d+' '+a>localminute() and not q('select 1 from offers where shift_id=?',(key,)).fetchone():
                 out+=form('offer',f'<input type=hidden name=id value="{key}">','Ter overname aanbieden' if admin else 'Aanbieden voor overname of ruil')
