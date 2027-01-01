@@ -347,7 +347,8 @@ def prices(d,data):
         age=int(d[:4])-int(born[:4])-(d[5:]<born[5:])
         value=v if k=='fixed' else levels.get((k,min(age,20 if k=='V' else 21)))
         if value is not None:rates[n]=value
-    rates.update(dict.fromkeys(HELPERS,0))
+    rates.update(dict.fromkeys(HELPERS[:1],0))
+    rates.update(dict.fromkeys(HELPERS[1:2],2000))
     return rates
 def month_prices(first,last,names):
     data=rate_data()
@@ -403,7 +404,7 @@ def rate_page(e,reply,user,admin,csrf,params):
     out+='</details></section>'
     for n in names:
         if n in HELPERS:
-            out+=f'<section>{h(n)} · € 0,00</section>'
+            out+=f'<section>{h(n)} · '+('€ 0,00' if private_member(n) else 'ZZP · fictief € 20,00 per uur · zonder opslag · buiten loonbetaling')+'</section>'
             continue
         b,k,v=profiles.get(n,('','',None))
         choices=''.join(f'<option value="{code}" {"selected" if code==k else ""}>{label}</option>' for code,label in [('age','Leeftijd'),('V','Leidinggevend V'),('fixed','Eigen tarief')])
@@ -502,7 +503,7 @@ def advice(ym):
     for i in range(calendar.monthrange(first.year,first.month)[1]):
         day=first+timedelta(days=i)
         d=str(day)
-        paid=[v for n,v in prices(d,rates).items() if n in active and v>0]
+        paid=[v for n,v in prices(d,rates).items() if n in active and n not in HELPERS and v>0]
         hourly=round(statistics.mean(paid))*(100+surcharge)/100 if paid else None
         yearly=[[v for t,v in history if t.weekday()==day.weekday() and t.year==day.year-offset] for offset in range(1,5)]
         event=EVENTS.get(str(day.day),'') if ym=='2027-01' else ''
@@ -681,7 +682,7 @@ def month(e,start,params,csrf,personal=None):
         return respond(out,typ='text/calendar',extra=[('Content-Disposition',f'attachment; filename="Lunchroom-{ym}.ics"')])
     daily=month_prices(first,last,names)
     rates=daily[str(first)]
-    wages=[v for v in rates.values() if v>0]
+    wages=[v for n,v in rates.items() if n not in HELPERS and v>0]
     estimate={}
     if ym=='2027-01':
         for i in range(last.day):
@@ -694,7 +695,7 @@ def month(e,start,params,csrf,personal=None):
         if r['state']=='Geannuleerd':continue
         labels.setdefault(d,[]).append(('Voorstel · ' if r['state']=='Voorstel' else '')+r['a']+' '+r['kind']+' · '+r['guests'])
         if r['state']=='Bevestigd' and d in estimate:estimate[d]+=r['sales']
-    budget={'bookingLabels':labels,'advice':advice(ym),'groups':group_windows(ym),'helpers':HELPERS[1:],'daily':daily,'rates':list(rates.items()),'avg':(sum(wages)*2+len(wages))//(2*len(wages)) if wages else None,
+    budget={'bookingLabels':labels,'advice':advice(ym),'groups':group_windows(ym),'helpers':[],'zzp':HELPERS[1:2],'daily':daily,'rates':list(rates.items()),'avg':(sum(wages)*2+len(wages))//(2*len(wages)) if wages else None,
             'rate':(q('select surcharge from budget_settings where ym=?',(ym,)).fetchone() or (30,))[0],
             'manual':dict(q('select d,cents from budget_sales where d between ? and ?',(str(first),str(last)))),
             'estimate':estimate}
@@ -812,15 +813,16 @@ function totals(list){
  let ds=[...new Set(list.map(r=>r[2]))],values=ds.map(d=>budget.manual[d]??budget.estimate[d])
  let missing=values.filter(x=>x==null).length
  let revenue=missing||!ds.length?null:values.reduce((a,b)=>a+b,0)
- let quarters=0,weighted=0,fallback=0
+ let quarters=0,weighted=0,fallback=0,contract=0
  for(const [,name,d,a,b] of list){
   const length=q(b)-q(a),rate=Object.hasOwn(budget.daily[d],name)?budget.daily[d][name]:hourlyRates.get(name)
   if(budget.helpers.includes(name))continue
+  if(budget.zzp?.includes(name)){contract+=length*rate;continue}
   quarters+=length
   if(rate==null)fallback+=length
   weighted+=length*(rate??budget.avg)
  }
- const loaded=v=>budget.avg==null?null:Math.round(v*(100+budget.rate)/400)
+ const loaded=v=>budget.avg==null&&quarters?null:Math.round(v*(100+budget.rate)/400+contract/4)
  const baseline=loaded(quarters*budget.avg),scheduled=loaded(weighted)
  const cost=individual?scheduled:baseline
  let target=revenue==null?null:Math.round(revenue*.35)
@@ -843,7 +845,7 @@ function finance(list){
   ;(weeks[w]??=[]).push(r)
  }
  $('weeks').innerHTML=day?'':Object.entries(weeks).sort((a,b)=>a[1][0][2].localeCompare(b[1][0][2])).map(([w,r])=>' <span>Week '+w+' '+totals(r).badge+'</span>').join('')
- $('method').textContent=(individual?'Per dienst geldt het tarief op de werkdag. De tabel bevat al 8% vakantietoeslag. Bij ontbrekend tarief geldt het gemiddelde van ':'Gemiddelde op de eerste dag van de maand: ')+eur(budget.avg)+'. Alle geplande uren tellen mee, inclusief uren buiten openingstijd. Beide berekeningen gebruiken '+budget.rate+'% werkgeversopslag. '+(ym==='2027-01'?'Automatische omzet is het gemiddelde van dezelfde weekdag in januari 2026, 10–17 uur. ':'Geen automatische omzet voor deze maand. ')+(day?(budget.manual[day]!=null?'Eigen dagomzet gebruikt.':''):'Eigen dagomzetten hebben voorrang. Bevestigde extra omzet wordt alleen bij de automatische schatting opgeteld.')
+ $('method').textContent=(individual?'Per dienst geldt het tarief op de werkdag. De tabel bevat al 8% vakantietoeslag. Bij ontbrekend tarief geldt het gemiddelde van ':'Gemiddelde op de eerste dag van de maand: ')+eur(budget.avg)+'. Alle geplande uren tellen mee, inclusief uren buiten openingstijd. Beide berekeningen gebruiken '+budget.rate+'% werkgeversopslag. Voor zzp geldt in beide standen € 20 per uur zonder opslag. '+(ym==='2027-01'?'Automatische omzet is het gemiddelde van dezelfde weekdag in januari 2026, 10–17 uur. ':'Geen automatische omzet voor deze maand. ')+(day?(budget.manual[day]!=null?'Eigen dagomzet gebruikt.':''):'Eigen dagomzetten hebben voorrang. Bevestigde extra omzet wordt alleen bij de automatische schatting opgeteld.')
  $('rate').value=budget.rate;$('daily').hidden=!day
  $('sales').disabled=!day;$('sales').value=budget.manual[day]==null?'':(budget.manual[day]/100).toFixed(2)
 }
@@ -1195,7 +1197,7 @@ def offer_action(op,f,user,admin):
     k=int(f['id'])
     if op=='offer':
         s=q('select name,d,a,b from scheduled where id=?',(k,)).fetchone()
-        if not s or s[0] in HELPERS or (not admin and s[0]!=user) or s[1]+' '+s[2]<=now:raise ValueError
+        if not s or private_member(s[0]) or (not admin and s[0]!=user) or s[1]+' '+s[2]<=now:raise ValueError
         q('insert into offers(shift_id,owner,d,a,b) values(?,?,?,?,?)',(k,*s))
         if not admin:notify_planner('Dienst aangeboden',user,s[1],s[2]+'–'+s[3])
         return s[1]
@@ -1734,7 +1736,7 @@ def serve(e,start):
             if not private_member(name):absent.setdefault(d,[]).append(name)
         reasons=[[int(d[-2:]),int(units(a)),int(units(b)),n,v] for d,a,b,n,v in q("select s.d,s.a,s.b,s.name,x.reason from scheduled s join visible_reasons x on x.sid=s.id where s.d like '2027-01-%' order by s.a")]
         jan_rates=month_prices(date(2027,1,1),date(2027,1,31),{n for n, in q('select name from roster_names union select name from scheduled union select name from jan_wages') if not private_member(n)})
-        payload=json.dumps({'combined':advice('2027-01'),'daily':jan_rates,'reasons':reasons,'windows':{str(int(d[-2:]))+'-'+n:[int(units(a)),int(units(b))] for n,d,a,b in q("select name,d,a,b from availability where a<>'' and d like '2027-01-%'") if not private_member(n)},'original':{k:v[0] for k,v in SEED.items()},'absent':absent,'override':dict(q("select d,cents from budget_sales where d like '2027-01-%'")),'loadPct':(q("select surcharge from budget_settings where ym='2027-01'").fetchone() or (30,))[0],'school':calendar_labels(date(2027,1,1),date(2027,1,31)),'wages':jan_rates['2027-01-01'],'history':HIST,'stats':comparison(),'events':EVENTS,'notes':dict(q('select k,v from jan27_notes'))}).replace('<',r'\u003c')
+        payload=json.dumps({'combined':advice('2027-01'),'daily':jan_rates,'reasons':reasons,'windows':{str(int(d[-2:]))+'-'+n:[int(units(a)),int(units(b))] for n,d,a,b in q("select name,d,a,b from availability where a<>'' and d like '2027-01-%'") if not private_member(n)},'original':{k:v[0] for k,v in SEED.items()},'absent':absent,'override':dict(q("select d,cents from budget_sales where d like '2027-01-%'")),'loadPct':(q("select surcharge from budget_settings where ym='2027-01'").fetchone() or (30,))[0],'school':calendar_labels(date(2027,1,1),date(2027,1,31)),'wages':{n:v for n,v in jan_rates['2027-01-01'].items() if n not in HELPERS},'history':HIST,'stats':comparison(),'events':EVENTS,'notes':dict(q('select k,v from jan27_notes'))}).replace('<',r'\u003c')
         return send(JAN.replace('__CSRF__',csrf).replace('__STATE__',payload).replace('__LIVE__',live(),1),mime='text/html')
     msg=''
     def redirect(token=None,age=None):
@@ -1911,7 +1913,7 @@ def serve(e,start):
             out+=f'<main>{a} – {b} &nbsp; <b>{h(n)}</b> · {h(role)} '+('⚠ Verhinderd ' if unavailable(n,d,a,b) else '')
             if n not in HELPERS and d+' '+b<=localminute():
                 out+=f'<a href="?uren={d[:7]}#dienst{key}">Uren</a>'
-            if n not in HELPERS and d+' '+a>localminute() and not q('select 1 from offers where shift_id=?',(key,)).fetchone():
+            if not private_member(n) and d+' '+a>localminute() and not q('select 1 from offers where shift_id=?',(key,)).fetchone():
                 out+=form('offer',f'<input type=hidden name=id value="{key}">','Ter overname aanbieden' if admin else 'Aanbieden voor overname of ruil')
             if admin:
                 choices=opts.replace('<option>'+h(n)+'</option>','<option selected>'+h(n)+'</option>')
