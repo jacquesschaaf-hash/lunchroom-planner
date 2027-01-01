@@ -60,14 +60,41 @@ def activate(n,f,now,row):
         q('update people set salt=?,pw=? where name=? and admin=0',(salt,pw,n))
     return salt,pw,0
 
+q('create table if not exists recovery(name text primary key, fingerprint text, expires real, attempts integer)')
+
+def issue_reset(name,now):
+    if not q('select 1 from people where name=? and admin=0 and name not in (select name from activation)',(name,)).fetchone():raise ValueError
+    code=secrets.token_hex(8)
+    q('insert or replace into recovery values(?,?,?,5)',(name,key_for(code),now+900))
+    return '-'.join(code[i:i+4] for i in range(0,16,4))
+
+def reset_password(name,f,now):
+    new=f.get('new','')
+    if not 12<=len(new)<=256 or new!=f.get('again'):
+        return 'Gebruik 12 tot 256 tekens en vul twee keer hetzelfde nieuwe wachtwoord in.'
+    code=f.get('reset','').strip().lower().replace('-','').replace(' ','')
+    with db:
+        db.execute('begin immediate')
+        ticket=q('select fingerprint from recovery join people using(name) where name=? and admin=0 and expires>? and attempts>0',(name,now)).fetchone()
+        if not ticket or not secrets.compare_digest(ticket[0],key_for(code)):
+            q('update recovery set attempts=attempts-1 where name=? and attempts>0',(name,))
+            return 'Controleer je naam en herstelcode. Vraag bij de planner een nieuwe code aan als de oude is verlopen of opgebruikt.'
+        salt=os.urandom(16)
+        q('update people set salt=?,pw=? where name=? and admin=0',(salt,digest(new,salt),name))
+        q('delete from recovery where name=?',(name,))
+        q('delete from devices where name=?',(name,))
+    for token,row in list(sessions.items()):
+        if row[0]==name:sessions.pop(token,None)
+    return ''
+
 def tickets(form):
-    out='<section><details><summary>Medewerkers · activatiecodes</summary><p>Geef de code persoonlijk door. Een code is 14 dagen geldig en vervalt bij het instellen van een eigen wachtwoord.</p>'
+    out='<section><details><summary>Medewerkers · activatiecodes en wachtwoordherstel</summary><p>Geef de code persoonlijk door. Een code is 14 dagen geldig en vervalt bij het instellen van een eigen wachtwoord.</p>'
     for n,code,until in q('select p.name,a.code,a.expires from people p left join activation a on p.name=a.name where p.admin=0 order by p.name'):
         out+='<main><b>'+h(n)+'</b> · '
         if code:
             out+=('<code>'+h(code)+'</code>' if until>=time.time() else 'Verlopen')
             out+=form('renew_code','<input type=hidden name=n value="'+h(n)+'">','Code vervangen')
-        else:out+='Actief'
+        else:out+='Actief'+form('issue_reset','<input type=hidden name=n value="'+h(n)+'">','Herstelcode maken')
         out+='</main>'
     return out+'</details></section>'
 
@@ -1672,7 +1699,11 @@ def serve(e,start):
             op=f['op']
             if private_member(user) and op!='exit':return reply('Alleen lezen','403 Forbidden')
             n=f.get('n','').strip()
-            if op=='login':
+            if op=='reset_password' and not user:
+                msg=reset_password(n,f,now)
+                if not msg:return reply('<section><h2>Wachtwoord gewijzigd</h2><p>Je bent op alle apparaten uitgelogd.</p><a href="?">Opnieuw inloggen</a></section>')
+                params['herstel']=['1']
+            elif op=='login':
                 failures[:]=[t for t in failures if now-t<60]
                 if len(failures)>=8:return reply('Wacht een minuut en probeer opnieuw.','429 Too Many Requests')
                 row=q('select salt,pw,admin from people where name=?',(n,)).fetchone()
@@ -1720,6 +1751,9 @@ def serve(e,start):
                         sessions.pop(sid,None)
                         if external:q('delete from devices where key=?',(key_for(sid),))
                         return redirect('',0)
+                    elif op=='issue_reset' and admin and user=='planner':
+                        code=issue_reset(n,now)
+                        return reply(f'<section><h2>Herstelcode voor {h(n)}</h2><p><strong style="font: bold 1.2rem monospace">{code}</strong></p><p>Controleer de identiteit en geef deze code persoonlijk door via een bekend contactadres of telefoonnummer. Geldig voor één keer, 15 minuten en maximaal vijf pogingen. Een nieuwe code vervangt de vorige.</p><a href="?">Terug naar de planner</a></section>')
                     elif op=='renew_code' and admin and user=='planner':
                         q('update activation set code=?,expires=? where name=?',(secrets.token_hex(5),int(now)+14*86400,n))
                     elif op=='add' and admin:add(n,f['p'])
@@ -1759,7 +1793,10 @@ def serve(e,start):
         creds+='<label class="keep"><input type=checkbox name=remember>Ingelogd blijven op dit apparaat</label><span>Alleen op je eigen toestel · 90 dagen voor medewerkers, 7 dagen voor de planner.</span>'
     if not user:
         creds+='<details><summary>Eerste keer aanmelden</summary><p>Vul hierboven je voornaam en startwachtwoord in. Kies hieronder een ander wachtwoord van minimaal 12 tekens.</p><label>Persoonlijke activatiecode<input name=code autocomplete=one-time-code autocapitalize=none></label><label>Nieuw wachtwoord<input type=password name=new autocomplete=new-password></label><label>Herhaal wachtwoord<input type=password name=again autocomplete=new-password></label></details>'
-    if not user:return reply(out+'<section class="signin"><!--badge--><h2>Inloggen</h2>'+form('login',creds,'Inloggen')+'</section>')
+    if not user and 'herstel' in params:
+        fields='<label>Voornaam<input name=n required maxlength=40 autocomplete=username></label><label>Herstelcode<input name=reset required autocomplete=one-time-code autocapitalize=none spellcheck=false></label><label>Nieuw wachtwoord · minimaal 12 tekens<input type=password name=new required minlength=12 maxlength=256 autocomplete=new-password></label><label>Herhaal nieuw wachtwoord<input type=password name=again required minlength=12 maxlength=256 autocomplete=new-password></label>'
+        return reply('<section class="signin"><!--badge--><h2>Wachtwoord vergeten?</h2><p>Vraag de planner persoonlijk om een herstelcode. Je hebt 15 minuten en vijf pogingen. Na het wijzigen log je op al je apparaten opnieuw in.</p>'+out+form('reset_password',fields,'Wachtwoord wijzigen')+'<p><a href="?">Terug naar inloggen</a></p></section>')
+    if not user:return reply(out+'<section class="signin"><!--badge--><h2>Inloggen</h2>'+form('login',creds,'Inloggen')+'<p><a href="?herstel=1">Wachtwoord vergeten?</a></p></section>')
     out+=f'<section>{h(user)} · '+('Planner' if admin else 'Mijn diensten')+form('exit','','Uitloggen')+'</section>'
     out+=f'<nav><a href="?uren={localminute()[:7]}">Urenregistratie</a></nav>'
     if admin and user=='planner':out+=tickets(form)
