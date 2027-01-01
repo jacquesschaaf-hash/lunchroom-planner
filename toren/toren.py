@@ -388,6 +388,77 @@ def rate_page(e,reply,user,admin,csrf,params):
 with db:
     q('create table if not exists group_window(d text primary key,a integer,b integer,extra integer)')
 
+with db:
+    q("create table if not exists bookings(id integer primary key autoincrement, source text unique, d text, kind text, guests text, a text, b text, prep integer, cleanup integer, extra integer, sales integer, note text, state text, rev integer default 1)")
+
+def booking_fields(f):
+    d=f['d']
+    if not re.fullmatch(r'20[0-9]{2}-[0-9]{2}-[0-9]{2}',d) or str(date.fromisoformat(d))!=d:raise ValueError
+    kind,guests,note=(f[k].strip() for k in ('kind','guests','note'))
+    if not kind or len(kind)>70 or len(guests)>25 or len(note)>500 or any(ord(x)<32 for x in kind+guests):raise ValueError
+    a,b=f['a'],f['b']
+    if not all(re.fullmatch(r'(?:[01][0-9]|2[0-3]):(?:00|15|30|45)',v) for v in (a,b)) or a>=b:raise ValueError
+    prep,cleanup,extra=(int(f[k]) for k in ('prep','cleanup','extra'))
+    if not (0<=extra<=15 and 0<=prep<=min(240,15*units(a)) and 0<=cleanup<=min(240,1440-15*units(b))) or prep%15 or cleanup%15:raise ValueError
+    amount=f['sales'].strip().replace(',','.') or '0'
+    if not re.fullmatch(r'[0-9]{1,6}(?:[.][0-9]{1,2})?',amount):raise ValueError
+    return (d,kind,guests,a,b,prep,cleanup,extra,round(float(amount)*100),note)
+
+def import_bookings():
+    raw=json.loads((root/'options.json').read_text()).get('boekingen_import') or '[]'
+    with db:
+        for f in json.loads(raw):
+            fields=booking_fields(f)
+            q("insert or ignore into bookings(source,d,kind,guests,a,b,prep,cleanup,extra,sales,note,state) values(?,?,?,?,?,?,?,?,?,?,?,'Voorstel')",(f['source'],*fields))
+
+    logging.warning("Boekingen uit mail opgeslagen: %d",q("select count(*) from bookings where source is not null").fetchone()[0])
+try:import_bookings()
+except (ValueError,TypeError,KeyError,AttributeError):logging.warning('Controleer boekingen_import')
+
+def bookings(ym,all_states=False):
+    return [dict(zip('id source d kind guests a b prep cleanup extra sales note state rev'.split(),r)) for r in q('select * from bookings where d like ? order by d,a,id',(ym+'-%',)) if all_states or r[-2]=='Bevestigd']
+
+def booking_page(e,reply,params,csrf):
+    ym=params['boekingen'][0]
+    if not re.fullmatch(r'20[0-9]{2}-(?:0[1-9]|1[0-2])',ym):return reply('Ongeldige maand','400 Bad Request')
+    if e['REQUEST_METHOD']=='POST':
+        try:
+            size=int(e.get('CONTENT_LENGTH') or 0)
+            if not 0<size<=16000 or e.get('HTTP_SEC_FETCH_SITE')=='cross-site':raise ValueError
+            f={k:v[0] for k,v in parse_qs(e['wsgi.input'].read(size).decode(),keep_blank_values=True).items()}
+            if f['csrf']!=csrf:return reply('Vernieuw de pagina','403 Forbidden')
+            state=f['state']
+            if state not in ('Voorstel','Bevestigd','Geannuleerd'):raise ValueError
+            fields=booking_fields(f)
+            with db:
+                if f['id']:
+                    if not q('update bookings set d=?,kind=?,guests=?,a=?,b=?,prep=?,cleanup=?,extra=?,sales=?,note=?,state=?,rev=rev+1 where id=? and rev=? and d like ?',(*fields,state,int(f['id']),int(f['rev']),ym+'-%')).rowcount:return reply('Boeking gewijzigd. Vernieuw de pagina.','409 Conflict')
+                else:q('insert into bookings(d,kind,guests,a,b,prep,cleanup,extra,sales,note,state) values(?,?,?,?,?,?,?,?,?,?,?)',(*fields,state))
+            return reply('','303 See Other',[('Location','?boekingen='+fields[0][:7])])
+        except (ValueError,KeyError,TypeError):return reply('Controleer de velden. Gebruik kwartieren binnen dezelfde dag.','400 Bad Request')
+    def form(r):
+        def inp(k,label,attrs=''):
+            val=r.get(k,'')
+            if k=='sales' and val:val='%.2f'%(val/100)
+            return f'<label>{label}<input name="{k}" {attrs} value="{h(str(val),quote=True)}"></label>'
+        fields=inp('d','Datum','type=date required')+inp('kind','Boeking','required maxlength=70')+inp('guests','Gasten','maxlength=25')
+        for k,title in [('a','Begin'),('b','Einde')]:fields+=inp(k,title,'type=time step=900 required')
+        for k,title in [('prep','Voorbereiding (min)'),('cleanup','Opruimen (min)')]:fields+=inp(k,title,'required type=number min=0 step=15 max=240')
+        fields+=inp('extra','Extra medewerkers','required type=number min=0 max=15')+inp('sales','Extra omzet excl. btw (€)','inputmode=decimal')
+        return f"""<form method=post><input type=hidden name=csrf value="{csrf}"><input type=hidden name=id value="{r.get('id','')}"><input type=hidden name=rev value="{r.get('rev','')}">{fields}
+        <label style="grid-column:1/-1">Opmerkingen<textarea name=note maxlength=500 rows=3>{h(r.get('note',''))}</textarea></label>
+        <button name=state value="Bevestigd">Bevestigen en opslaan</button><button name=state value="Voorstel">Als voorstel bewaren</button><button name=state value="Geannuleerd" style="background:#873a36">Boeking annuleren</button></form>"""
+    d=params.get('dag',[ym+'-01'])[0]
+    out=f"""<style>details{{background:white;padding:16px;margin:12px 0;border-radius:10px}}summary{{cursor:pointer;font-weight:bold}}form{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr));gap:14px;margin-top:16px}}label{{display:grid;gap:5px}}input,textarea{{min-width:0;width:100%;box-sizing:border-box;font:inherit;padding:8px}}</style>
+    <nav><a href="?blad={ym}">← Maandblad</a></nav><h2>Boekingen · {ym[5:]}-{ym[:4]}</h2>
+    <p>Alleen bevestigde boekingen tellen mee voor het advies van 10–17 uur en de agenda van de planner. Extra medewerkers gelden ook voor voorbereiding en opruimen. Een bestaande handmatige groepsopslag en de boekingen tellen per kwartier voor de hoogste van beide.</p>
+    <p>Vul alleen extra lunchroomomzet boven op de historische schatting in. Een eigen dagomzet gaat altijd voor. Voorstellen wijzigen geen diensten of bedragen.</p>
+    <details><summary>+ Nieuwe boeking</summary>"""+form(dict(d=d,prep=0,cleanup=0,extra=0))+'</details>'
+    for r in bookings(ym,True):
+        label=f"{r['d'][8:]} · {r['a']}–{r['b']} · {r['kind']} · {r['guests'] or '?'} gasten"
+        out+=f"""<details><summary>{h(label)} · {r['state']}{' · mail' if r['source'] else ''}</summary>{form(r)}</details>"""
+    return reply(out)
+
 def group_windows(ym):
     return {d:[a,b,v] for d,a,b,v in q('select * from group_window where d like ?',(ym+'-%',))}
 
@@ -399,6 +470,7 @@ def advice(ym):
     surcharge=(q('select surcharge from budget_settings where ym=?',(ym,)).fetchone() or (30,))[0]
     history=[(date.fromisoformat(k),v) for k,v in FOUR.items() if k[5:7]==ym[5:7] and 0<first.year-int(k[:4])<=4]
     groups=group_windows(ym)
+    booked=bookings(ym)
     out={}
     for i in range(calendar.monthrange(first.year,first.month)[1]):
         day=first+timedelta(days=i)
@@ -407,8 +479,11 @@ def advice(ym):
         hourly=round(statistics.mean(paid))*(100+surcharge)/100 if paid else None
         yearly=[[v for t,v in history if t.weekday()==day.weekday() and t.year==day.year-offset] for offset in range(1,5)]
         event=EVENTS.get(str(day.day),'') if ym=='2027-01' else ''
+        today=[r for r in booked if r['d']==d]
+        if today:event=' · '.join(r['a']+'–'+r['b']+' '+r['kind']+' ('+r['guests']+')' for r in today)
         match=re.search(r'([01]?[0-9])[.:]([0-5][0-9])',event)
         rule=groups.get(d)
+        quarters=[]
         financial=[];combined=[];why=[]
         for i in range(7):
             hour=i+10
@@ -422,14 +497,16 @@ def advice(ym):
             if day.weekday()>=5:reasons.append('weekend')
             if 12<=hour<15:reasons.append('lunch')
             if holiday(day) and 11<=hour<16:reasons.append(holiday(day))
-            if not rule and match and hour==int(match[1]):reasons.append('groepsontvangst')
+            if not today and not rule and match and hour==int(match[1]):reasons.append('groepsontvangst')
             base=max(budget or 0,2 if reasons else 1)
-            if rule and rule[0]<=hour<rule[1]:
-                base+=rule[2]
-                reasons.append('groep +'+str(rule[2]))
+            manual=rule[2] if rule and rule[0]<=hour<rule[1] else 0
+            extras=[max(manual,sum(r['extra'] for r in today if units(r['a'])-r['prep']//15<=t<units(r['b'])+r['cleanup']//15)) for t in range(hour*4,hour*4+4)]
+            if max(extras):reasons.append('groep +'+str(max(extras)))
+            quarters.extend(base+x for x in extras)
+            base+=max(extras)
             combined.append(base)
             why.append(('€ '+str(round(amount/100)) if amount is not None else 'Geen vierjaarscijfer')+' · '+(', '.join(reasons) or 'regulier'))
-        out[d]=dict(norm=combined,financial=financial,why=why,event=event,check=bool(event and not match and not rule))
+        out[d]=dict(norm=combined,quarters=quarters,financial=financial,why=why,event=event,check=bool(event and not match and not rule))
     return out
 
 def historical_norms(ym):
@@ -452,7 +529,7 @@ def personal_help(user,params,csrf):
     <p>Alleen voor jou · Je bent niet ingeroosterd. De planner kan deze uren gewoon invullen.</p>
     <h2>{title} {first.year}</h2><nav><a href="?mijn={prev}">← Vorige</a><a href="?">Deze maand</a><a href="?mijn={nxt}">Volgende →</a></nav>
     <p>Van 10 tot 17 uur, als iemand alleen staat of de bezetting onder het advies ligt. Alleen tijden met minimaal één medewerker in het rooster.</p>"""
-    norms=historical_norms(ym)
+    norms=advice(ym)
     rows={}
     for d,a,b in q('select d,a,b from scheduled where d>=? and d<? order by d',(str(first),str(following))):
         rows.setdefault(d,[]).append((units(a),units(b)))
@@ -463,7 +540,7 @@ def personal_help(user,params,csrf):
         for t in range(40,68):
             n=sum(a<=t<b for a,b in slots)
             if not n or d+' '+clock(t+1)<=now:continue
-            target=norms[d][t//4-10]
+            target=norms[d]['quarters'][t-40]
             if n>1 and n>=target:continue
             if unavailable(user,d,clock(t),clock(t+1)):continue
             why='Eén medewerker alleen' if n==1 else f'{n} aanwezig · advies {target}'
@@ -560,6 +637,11 @@ def month(e,start,params,csrf,personal=None):
             title=n.replace(chr(92),chr(92)*2).replace(';',r'\;').replace(',',r'\,').replace('\r',' ').replace('\n',' ')
             t=d.replace('-','')+'T'
             lines+=['BEGIN:VEVENT',f'UID:lunchroom-{key}@toren.local','DTSTAMP:'+stamp,'DTSTART:'+t+a.replace(':','')+'00','DTEND:'+t+b.replace(':','')+'00','SUMMARY:'+title+' · Lunchroom','CLASS:PRIVATE','END:VEVENT']
+        if personal is None:
+            for r in bookings(ym):
+                t=r['d'].replace('-','')+'T'
+                title=(r['kind']+' · '+r['guests']+' gasten').replace(chr(92),chr(92)*2).replace(';',r'\;').replace(',',r'\,')
+                lines+=['BEGIN:VEVENT','UID:booking-'+str(r['id'])+'@toren.local','DTSTAMP:'+stamp,'DTSTART:'+t+r['a'].replace(':','')+'00','DTEND:'+t+r['b'].replace(':','')+'00','SUMMARY:'+title,'CLASS:PRIVATE','END:VEVENT']
         lines.append('END:VCALENDAR')
         out=''
         for line in lines:
@@ -579,7 +661,13 @@ def month(e,start,params,csrf,personal=None):
             d=first+timedelta(days=i)
             peers=[sum(v) for k,v in HIST.items() if date.fromisoformat(k).weekday()==d.weekday()]
             if peers:estimate[str(d)]=round(statistics.mean(peers))
-    budget={'advice':advice(ym),'groups':group_windows(ym),'helpers':HELPERS[1:],'daily':daily,'rates':list(rates.items()),'avg':(sum(wages)*2+len(wages))//(2*len(wages)) if wages else None,
+    labels={}
+    for r in bookings(ym,True):
+        d=r['d']
+        if r['state']=='Geannuleerd':continue
+        labels.setdefault(d,[]).append(('Voorstel · ' if r['state']=='Voorstel' else '')+r['a']+' '+r['kind']+' · '+r['guests'])
+        if r['state']=='Bevestigd' and d in estimate:estimate[d]+=r['sales']
+    budget={'bookingLabels':labels,'advice':advice(ym),'groups':group_windows(ym),'helpers':HELPERS[1:],'daily':daily,'rates':list(rates.items()),'avg':(sum(wages)*2+len(wages))//(2*len(wages)) if wages else None,
             'rate':(q('select surcharge from budget_settings where ym=?',(ym,)).fetchone() or (30,))[0],
             'manual':dict(q('select d,cents from budget_sales where d between ? and ?',(str(first),str(last)))),
             'estimate':estimate}
@@ -591,7 +679,7 @@ SHEET=r"""<!doctype html><html lang=nl><meta charset=utf-8><meta name=viewport c
 *{box-sizing:border-box}body{margin:2%;background:#eef4f5;font:14px system-ui;color:#15394a}header,nav,form{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{background:#12384b;color:white;padding:14px;border-radius:12px;border-bottom:4px solid #ffc367}h2{margin:0 auto 0 0}button,a,input,select{font:inherit;border:1px solid #c0d2d7;border-radius:6px;padding:7px;background:white;color:#12384b;cursor:pointer;text-decoration:none}nav{margin:12px 0}button:hover,a:hover,button:focus-visible{outline:2px solid #168687;z-index:5}#grid{overflow:auto;max-height:73vh;border-radius:9px;background:white}table{border-spacing:0;font-variant-numeric:tabular-nums}th,td{border:solid #dbe5e8;border-width:0 1px 1px 0;padding:2px;text-align:center;white-space:nowrap}th{background:#dcebed;padding:6px;position:sticky;top:0;z-index:2}tbody th,thead th:first-child{left:0;z-index:1}thead th:first-child{z-index:4}td button,th button{border:0;padding:4px 6px;background:transparent}td button{display:block;width:100%;min-width:102px;color:#859ba3}.shift,.active{background:#126864;color:white}.weekend{background:#fff5e0}.away{background:#ffe0de;color:#8f2f28}.lane{position:relative;height:48px;background:repeating-linear-gradient(90deg,#d9e5e9 0 1px,transparent 1px var(--hour));border-bottom:1px solid #dae6ea}.bar{position:absolute;top:4px;bottom:4px;overflow:hidden;white-space:nowrap;padding:3px;touch-action:none;cursor:grab}.axis{position:sticky;top:0;background:#e5eff1;z-index:3;height:32px}.axis span{position:absolute;top:6px}.line{display:grid;grid-template-columns:145px 1fr}.line>b{padding:10px;background:#edf5f6;position:sticky;left:0;z-index:2}dialog{border:none;border-radius:12px;max-width:min(420px,95vw);color:inherit}dialog::backdrop{background:#09263588}form label{width:100%;display:flex;justify-content:space-between;align-items:center}#error{color:#982931}small{font-size:12px;font-weight:400}
 </style>
 <header><h2>Lunchroom · Maandblad</h2><input id=month type=month min=2000-01 max=2100-12 aria-label=Maand><a id=week>Weekplanner</a><a href="?bezetting=1">Analyse januari 2027</a><a id=export>Google Agenda ↓ .ics</a></header>
-<nav><button id=all>Maand</button><button id=prev>‹</button><select id=day aria-label=Dag></select><button id=next>›</button><button class=active id=add>+ Dienst</button><strong id=sum></strong></nav>
+<nav><button id=all>Maand</button><button id=prev>‹</button><select id=day aria-label=Dag></select><button id=next>›</button><button class=active id=add>+ Dienst</button><a id=book>Boekingen</a><strong id=sum></strong></nav>
 <style>
 #finance{background:white;border-radius:10px;padding:12px;margin:10px 0}
 #finance summary{cursor:pointer}#finance p{margin:8px 0}
@@ -622,7 +710,7 @@ $('month').onchange=e=>{if(e.target.value)location.search='?blad='+e.target.valu
 $('export').href='?blad='+ym+'&ics=1'
 $('person').replaceChildren(...names.map(n=>new Option(n,n)))
 $('date').min=iso(1);$('date').max=iso(last)
-$('day').replaceChildren(new Option('Kies dag',''),...dates.map(d=>new Option(label(d)+(holidays[d]?' · '+holidays[d]:''),d)))
+$('day').replaceChildren(new Option('Kies dag',''),...dates.map(d=>new Option(label(d)+((budget.bookingLabels||{})[d]?' · Boekingen':'')+(holidays[d]?' · '+holidays[d]:''),d)))
 function select(d){day=d;$('feedback').textContent='';render();$('grid').scrollTo(0,0)}
 $('all').onclick=()=>select('')
 $('day').onchange=e=>select(e.target.value)
@@ -728,7 +816,7 @@ function finance(list){
   ;(weeks[w]??=[]).push(r)
  }
  $('weeks').innerHTML=day?'':Object.entries(weeks).sort((a,b)=>a[1][0][2].localeCompare(b[1][0][2])).map(([w,r])=>' <span>Week '+w+' '+totals(r).badge+'</span>').join('')
- $('method').textContent=(individual?'Per dienst geldt het tarief op de werkdag. De tabel bevat al 8% vakantietoeslag. Bij ontbrekend tarief geldt het gemiddelde van ':'Gemiddelde op de eerste dag van de maand: ')+eur(budget.avg)+'. Alle geplande uren tellen mee, inclusief uren buiten openingstijd. Beide berekeningen gebruiken '+budget.rate+'% werkgeversopslag. '+(ym==='2027-01'?'Automatische omzet is het gemiddelde van dezelfde weekdag in januari 2026, 10–17 uur. ':'Geen automatische omzet voor deze maand. ')+(day?(budget.manual[day]!=null?'Eigen dagomzet gebruikt.':''):'Eigen dagomzetten hebben voorrang.')
+ $('method').textContent=(individual?'Per dienst geldt het tarief op de werkdag. De tabel bevat al 8% vakantietoeslag. Bij ontbrekend tarief geldt het gemiddelde van ':'Gemiddelde op de eerste dag van de maand: ')+eur(budget.avg)+'. Alle geplande uren tellen mee, inclusief uren buiten openingstijd. Beide berekeningen gebruiken '+budget.rate+'% werkgeversopslag. '+(ym==='2027-01'?'Automatische omzet is het gemiddelde van dezelfde weekdag in januari 2026, 10–17 uur. ':'Geen automatische omzet voor deze maand. ')+(day?(budget.manual[day]!=null?'Eigen dagomzet gebruikt.':''):'Eigen dagomzetten hebben voorrang. Bevestigde extra omzet wordt alleen bij de automatische schatting opgeteld.')
  $('rate').value=budget.rate;$('daily').hidden=!day
  $('sales').disabled=!day;$('sales').value=budget.manual[day]==null?'':(budget.manual[day]/100).toFixed(2)
 }
@@ -766,6 +854,7 @@ function normInfo(d,compact){
 }
 let pctNorm
 function render(){
+ $('book').href='?boekingen='+ym+(day?'&dag='+day:'')
  $('groupPanel').hidden=!day
  $('gStatus').textContent=''
  if(day){
@@ -787,7 +876,7 @@ function render(){
  let cols=names.slice().sort((a,b)=>Number(rows.some(r=>r[1]===b))-Number(rows.some(r=>r[1]===a)))
  g.innerHTML='<table><thead><tr><th>Dag · uren</th><th>Personeel %</th>'+cols.map(n=>'<th>'+esc(n)+'<br><small>'+hours(rows.filter(r=>r[1]===n))+'</small></th>').join('')+'</tr></thead><tbody>'+dates.map(d=>{
  let shifts=rows.filter(r=>r[2]===d)
- return '<tr class="'+([0,6].includes(new Date(d+'T12:00').getDay())?'weekend':'')+'"><th><button data-day="'+d+'">'+label(d)+' · '+hours(shifts)+(shifts.length?normInfo(d,true):'')+(holidays[d]?'<br><small style="color:#894209">'+holidays[d]+'</small>':'')+'</button></th><td>'+(shifts.length?totals(shifts).badge:'—')+'</td>'+cols.map((n,i)=>{
+ return '<tr class="'+([0,6].includes(new Date(d+'T12:00').getDay())?'weekend':'')+'"><th><button data-day="'+d+'">'+label(d)+' · '+hours(shifts)+(shifts.length?normInfo(d,true):'')+((budget.bookingLabels||{})[d]?'<br><small style="white-space:normal;color:#68471a">'+esc(budget.bookingLabels[d].join(' / '))+'</small>':'')+(holidays[d]?'<br><small style="color:#894209">'+holidays[d]+'</small>':'')+'</button></th><td>'+(shifts.length?totals(shifts).badge:'—')+'</td>'+cols.map((n,i)=>{
  let status=away.find(x=>x[0]===n&&x[1]===d)?.[2],off=status==='Niet beschikbaar'
  return '<td class="'+(off?'away':'')+'">'+(status?'<small>'+esc(status)+'</small>':'')+(shifts.filter(r=>r[1]===n).map(r=>'<button class=shift data-id="'+r[0]+'">'+r[3]+'–'+r[4]+(r[5]?'<br><small style="white-space:normal;overflow-wrap:anywhere">'+esc(r[5])+'</small>':'')+'</button>').join('')||(!off?'<button data-col="'+i+'" data-date="'+d+'">+</button>':''))+'</td>'
  }).join('')+'</tr>'
@@ -1511,6 +1600,9 @@ def serve(e,start):
         if e['REQUEST_METHOD'] in ('GET','HEAD'):return reply(personal_help(user,params,csrf))
         params={}
         e['QUERY_STRING']=''
+    if 'boekingen' in params:
+        if not admin or user!='planner':return reply('Alleen planner','403 Forbidden')
+        return booking_page(e,reply,params,csrf)
     if 'tarieven' in params:return rate_page(e,reply,user,admin,csrf,params)
     if 'betaling' in params:
         if not admin or user!='planner':return reply('Alleen planner','403 Forbidden')
@@ -1710,7 +1802,10 @@ def serve(e,start):
         d=str(m+timedelta(days=i))
         out+=f'<article><b>{day} {d[8:]}-{d[5:7]}</b><div>'
         away=[n for n, in q('select name from away where d=?',(d,)) if not private_member(n) and (admin or n==user)]
-        if admin and d.startswith('2027-01-') and str(int(d[-2:])) in EVENTS:out+='<p>'+h(EVENTS[str(int(d[-2:]))])+'</p>'
+        if admin:
+            items=[r for r in bookings(d[:7]) if r['d']==d]
+            for r in items:out+='<p>'+h(r['a']+'–'+r['b']+' '+r['kind']+' · '+r['guests'])+'</p>'
+            if not items and d.startswith('2027-01-') and str(int(d[-2:])) in EVENTS:out+='<p>'+h(EVENTS[str(int(d[-2:]))])+'</p>'
         if away:out+='<p>Verhinderd · '+h(', '.join(away))+'</p>'
         rows=[r for r in q('select id,name,a,b,role from scheduled where d=? order by a',(d,)) if admin or r[1]==user]
         if admin and rows and d in weeknorms:
