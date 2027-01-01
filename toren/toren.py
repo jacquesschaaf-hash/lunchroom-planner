@@ -1225,6 +1225,62 @@ def offer_action(op,f,user,admin):
 with db:
     q('create table if not exists trades(id integer primary key autoincrement, own integer, other integer, agreed integer default 0, unique(own,other))')
     q('create trigger if not exists clean_trade after delete on offers begin delete from trades where own=old.id or other=old.id; end')
+# Separate exercise. No shift IDs, offers, notifications or payroll entries.
+q('create table if not exists practice(id integer primary key check(id=1), a text,b text, stage integer, rev text)')
+
+def practice_names():
+    return [n for n, in q('select name from people where admin=0 order by name') if not private_member(n)]
+
+def practice_action(user,admin,f):
+    q('begin immediate')
+    pair=q('select a,b,stage,rev from practice').fetchone()
+    action=f['step']
+    if not pair:
+        a,b=f['left'],f['right']
+        names=practice_names()
+        if not admin or action!='start' or a==b or a not in names or b not in names:raise ValueError
+        q('insert into practice values(1,?,?,0,?)',(a,b,secrets.token_hex(12)))
+        return
+    a,b,stage,rev=pair
+    if rev!=f['rev'] or not (admin or user in (a,b)):raise ValueError
+    if action=='stop' and admin:
+        q('delete from practice')
+        return
+    if action=='again' and admin:stage=0
+    elif action=='offer' and not admin and stage<3:stage|=1 if user==a else 2
+    elif action=='propose' and stage==3 and user==a:stage=4
+    elif action=='agree' and stage==4 and user==b:stage=5
+    elif action=='confirm' and stage==5 and admin:stage=6
+    elif action=='cancel' and stage in (4,5):stage=3
+    else:raise ValueError
+    q('update practice set stage=?,rev=?',(stage,secrets.token_hex(12)))
+
+def practice_panel(user,admin,form):
+    pair=q('select a,b,stage,rev from practice').fetchone()
+    if not pair:
+        if not admin:return ''
+        opts=''.join('<option>'+h(n)+'</option>' for n in practice_names())
+        fields='<input type=hidden name=step value=start><label>Stelt voor<select name=left>'+opts+'</select></label><label>Gaat akkoord<select name=right>'+opts+'</select></label>'
+        return '<section><details><summary>Ruil oefenen</summary><p>Kies twee accounts. Alleen zij en de planner zien de oefening. Er worden geen mails verstuurd.</p>'+form('practice',fields,'Oefenruil starten')+'</details></section>'
+    a,b,stage,rev=pair
+    if not admin and user not in (a,b):return ''
+    def button(step,title):
+        return form('practice',f'<input type=hidden name=rev value="{rev}"><input type=hidden name=step value="{step}">',title)
+    x,y=h(a),h(b)
+    if stage==6:x,y=y,x
+    out='<section style="border:2px solid #bc872d"><h2>Oefenruil</h2><p>Fictieve diensten · Geen gevolgen voor je rooster, betaling of e-mail.</p>'
+    out+=f'<p>Zaterdag 10.00–13.00 · <b>{x}</b><br>Zondag 13.00–16.00 · <b>{y}</b></p>'
+    if stage<3:
+        out+='<p>Nog aanbieden door '+', '.join(n for bit,n in ((1,x),(2,y)) if not stage&bit)+'.</p>'
+        if not admin and not stage&(1 if user==a else 2):out+=button('offer','Oefendienst aanbieden')
+    elif stage==3:out+=button('propose','Ruil voorstellen') if user==a else f'<p>Wacht op voorstel van {x}.</p>'
+    elif stage==4:out+=button('agree','Akkoord met ruil') if user==b else f'<p>Wacht op akkoord van {y}.</p>'
+    elif stage==5:out+=button('confirm','Oefenruil bevestigen') if admin else '<p>Wacht op planner.</p>'
+    else:out+='<b>Oefenruil geslaagd. De oefendiensten zijn verwisseld.</b>'
+    if stage in (4,5):out+=button('cancel','Oefenruil annuleren')
+    if admin:out+=button('again','Opnieuw oefenen')+button('stop','Oefening verwijderen')
+    return out+'<p><a href="?">Vernieuwen</a></p></section>'
+
 def trade_ok(x,y):
     if not x or not y or not x[1] or not y[1] or x[1]==y[1]:return False
     for target,source in ((x,y),(y,x)):
@@ -1739,6 +1795,7 @@ def serve(e,start):
                             q('delete from devices')
                             pending.clear()
                         else:raise ValueError
+                    elif op=='practice':practice_action(user,admin,f)
                     elif op in ('propose','agree','cancel_trade','finalize'):
                         target=date.fromisoformat(trade_action(user,admin,op,f))
                         m=target-timedelta(days=target.weekday())
@@ -1799,6 +1856,7 @@ def serve(e,start):
     if not user:return reply(out+'<section class="signin"><!--badge--><h2>Inloggen</h2>'+form('login',creds,'Inloggen')+'<p><a href="?herstel=1">Wachtwoord vergeten?</a></p></section>')
     out+=f'<section>{h(user)} · '+('Planner' if admin else 'Mijn diensten')+form('exit','','Uitloggen')+'</section>'
     out+=f'<nav><a href="?uren={localminute()[:7]}">Urenregistratie</a></nav>'
+    out+=practice_panel(user,admin,form)
     if admin and user=='planner':out+=tickets(form)
     if admin and not external:
         if MAIL:
